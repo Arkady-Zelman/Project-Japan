@@ -378,6 +378,36 @@ def _coerce_value_to_mw(v, multiplier: float) -> float | None:
         return None
 
 
+_MIDNIGHT_START_LABELS = frozenset({"0:00", "00:00", "0:00:00", "00:00:00"})
+_MIDNIGHT_END_LABELS = frozenset({"24:00", "24:00:00"})
+
+
+def _parse_local_timestamps(date_col: pd.Series, time_col: pd.Series) -> pd.Series:
+    """Parse DATE+TIME into naive JST wall-clock datetimes at *slot start*.
+
+    Eight TSOs label the start of each 30-min slot (`00:00` … `23:30`).
+    Kyushu NW labels the *end* of the slot (`00:30` … `24:00`). `24:00` is
+    not a valid clock time, so a naive `to_datetime(..., errors="coerce")`
+    drops that row (JST 23:30–24:00) and stores the other 47 slots 30
+    minutes late — a daily hole at JST midnight plus a systematic join
+    mismatch vs JEPX (which is start-labelled).
+
+    Detect the end-labelled convention when the file contains `24:00` and
+    no midnight-start label, map `24:00` → next-day `00:00`, then shift
+    every timestamp back 30 minutes.
+    """
+    date_str = date_col.astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+    time_str = time_col.astype(str).str.strip()
+    is_24 = time_str.isin(_MIDNIGHT_END_LABELS)
+    time_for_parse = time_str.mask(is_24, "00:00")
+    ts = pd.to_datetime(date_str + " " + time_for_parse, format="mixed", errors="coerce")
+    ts = ts.mask(is_24, ts + pd.Timedelta(days=1))
+    has_midnight_start = bool(time_str.isin(_MIDNIGHT_START_LABELS).any())
+    if bool(is_24.any()) and not has_midnight_start:
+        ts = ts - pd.Timedelta(minutes=30)
+    return ts
+
+
 def _parse_rows(
     df: pd.DataFrame,
     src: UtilitySource,
@@ -389,11 +419,7 @@ def _parse_rows(
     if "DATE" not in df.columns or "TIME" not in df.columns:
         return []
 
-    ts = pd.to_datetime(
-        df["DATE"].astype(str) + " " + df["TIME"].astype(str),
-        format="mixed",
-        errors="coerce",
-    )
+    ts = _parse_local_timestamps(df["DATE"], df["TIME"])
     df = df.assign(_ts_jst=ts.dt.tz_localize("Asia/Tokyo"))
     df = df.dropna(subset=["_ts_jst"])
     df = df.assign(_ts_utc=df["_ts_jst"].dt.tz_convert("UTC"))
