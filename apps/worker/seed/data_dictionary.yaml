@@ -833,3 +833,369 @@
 - table: compute_runs
   column: created_at
   description: When the run was queued.
+
+# ---------------------------------------------------------------------------
+# Strategy tracker (migration 008, BUILD_SPEC §17). Forward-only paper-trading
+# ledger. Append-only: guard triggers refuse back-dated rows, edits and deletes.
+# ---------------------------------------------------------------------------
+- table: strategy_books
+  column: id
+  description: Internal UUID primary key of a tracked strategy book.
+- table: strategy_books
+  column: slug
+  description: Stable unique identifier of the book, e.g. bos-da-v1-TK (strategy, version, area code).
+  notes: A book's parameters are immutable. A changed assumption is a new book with a new slug.
+- table: strategy_books
+  column: name
+  description: Display name of the book.
+- table: strategy_books
+  column: area_id
+  description: FK to areas.id. The JEPX area whose day-ahead prices the book trades and settles on.
+- table: strategy_books
+  column: strategy_version
+  description: Version of the decision rule in code, e.g. bos-da-lp/1.0.0 (day-ahead basket-of-spreads solved as a linear programme).
+- table: strategy_books
+  column: power_mw
+  description: Maximum charge and discharge power of the paper battery, measured at the grid connection.
+  unit: MW
+- table: strategy_books
+  column: energy_mwh
+  description: Nameplate energy capacity of the paper battery.
+  unit: MWh
+- table: strategy_books
+  column: round_trip_eff
+  description: Round-trip efficiency. Split evenly, so each of charging and discharging loses sqrt(round_trip_eff).
+  unit: fraction (0-1)
+- table: strategy_books
+  column: soc_min_pct
+  description: Minimum state of charge the schedule may reach.
+  unit: fraction (0-1)
+  notes: Stored as a fraction despite the _pct suffix (0.10 = 10%), matching assets.soc_min_pct.
+- table: strategy_books
+  column: soc_max_pct
+  description: Maximum state of charge the schedule may reach.
+  unit: fraction (0-1)
+  notes: Stored as a fraction despite the _pct suffix (0.90 = 90%).
+- table: strategy_books
+  column: forecast_method
+  description: Name of the price forecast the decision uses, e.g. daytype_mean (mean of recent days of the same day type).
+- table: strategy_books
+  column: forecast_params
+  description: 'Parameters of the forecast method as JSON, e.g. {"k_days": 5}.'
+- table: strategy_books
+  column: cost_params
+  description: Cost assumptions as JSON. Keys are exchange_fee_jpy_kwh (per side), price_impact_jpy_kwh (per side) and degradation_jpy_mwh (per MWh discharged).
+  notes: The exchange fee is JEPX's published spot fee. Price impact and degradation are assumptions, not measurements. See BUILD_SPEC §17.4.
+- table: strategy_books
+  column: inception_date
+  description: First JST delivery day the book was tracked live. Nothing exists before it. There is no back-filled history.
+  unit: date (JST)
+- table: strategy_books
+  column: is_active
+  description: Whether the tracker still decides new positions for this book. A retired book keeps its history.
+- table: strategy_books
+  column: created_at
+  description: When the book row was inserted.
+  unit: timestamptz
+
+- table: strategy_positions
+  column: id
+  description: Internal UUID primary key of one book's position for one delivery day.
+- table: strategy_positions
+  column: book_id
+  description: FK to strategy_books.id.
+- table: strategy_positions
+  column: delivery_date
+  description: JST calendar day of delivery (48 half-hour slots, 00:00 to 24:00 JST). One row per book per day.
+  unit: date (JST)
+- table: strategy_positions
+  column: status
+  description: open (schedule fixed before the gate, not yet settled), settled (closed at published prices) or missed (no decision was stored before the gate).
+  notes: A missed day has zero PnL and is never filled in afterwards.
+- table: strategy_positions
+  column: decided_at
+  description: When the decision was stored. Stamped by the database clock in a trigger, so it cannot be back-dated.
+  unit: timestamptz
+- table: strategy_positions
+  column: gate_closure_at
+  description: JEPX day-ahead gate for this delivery day, 10:00 JST on the day before. Set by trigger from delivery_date.
+  unit: timestamptz
+  notes: An open position always has decided_at < gate_closure_at.
+- table: strategy_positions
+  column: data_cutoff_date
+  description: Latest JST delivery day whose published prices were available to the decision.
+  unit: date (JST)
+- table: strategy_positions
+  column: n_history_days
+  description: Number of past days the forecast averaged.
+  unit: days
+- table: strategy_positions
+  column: inputs_hash
+  description: SHA-256 of the canonical decision inputs (book parameters, history used, target day). Lets the decision be reproduced.
+- table: strategy_positions
+  column: schedule_hash
+  description: SHA-256 of the stored schedule (the legs in strategy_trades).
+- table: strategy_positions
+  column: forecast_prices_jpy_kwh
+  description: The 48 forecast prices the schedule was optimised against. Index 1 is the 00:00-00:30 JST slot.
+  unit: JPY/kWh (array of 48)
+- table: strategy_positions
+  column: expected_net_pnl_jpy
+  description: Net PnL the schedule would earn if the forecast prices were realised exactly, after all costs.
+  unit: JPY
+  notes: Ex-ante figure. Compare with strategy_daily_pnl.net_pnl_jpy for the realised result.
+- table: strategy_positions
+  column: miss_reason
+  description: Why no decision was stored, when status = missed. For example no_decision_before_gate or stale_prices.
+- table: strategy_positions
+  column: created_at
+  description: When the row was inserted.
+  unit: timestamptz
+
+- table: strategy_trades
+  column: id
+  description: Internal sequence primary key of one leg (one side in one half-hour slot).
+- table: strategy_trades
+  column: position_id
+  description: FK to strategy_positions.id.
+- table: strategy_trades
+  column: book_id
+  description: FK to strategy_books.id. Denormalised from the position for filtering.
+- table: strategy_trades
+  column: delivery_date
+  description: JST delivery day of the leg.
+  unit: date (JST)
+- table: strategy_trades
+  column: slot_start
+  description: Start of the half-hour delivery slot.
+  unit: timestamptz
+- table: strategy_trades
+  column: slot_index
+  description: JEPX slot number within the delivery day. 1 is 00:00-00:30 JST and 48 is 23:30-24:00 JST.
+- table: strategy_trades
+  column: side
+  description: buy (charge the battery from the grid) or sell (discharge to the grid).
+- table: strategy_trades
+  column: volume_mwh
+  description: Energy traded in the slot, measured at the grid connection. A multiple of 0.05 MWh, JEPX's bid unit of 0.1 MW for half an hour.
+  unit: MWh
+- table: strategy_trades
+  column: forecast_price_jpy_kwh
+  description: Forecast price for the slot at decision time.
+  unit: JPY/kWh
+- table: strategy_trades
+  column: fill_price_jpy_kwh
+  description: Published JEPX day-ahead area price the leg settled at. Null until the day is settled.
+  unit: JPY/kWh
+- table: strategy_trades
+  column: gross_jpy
+  description: Signed cash flow of the leg at the fill price. Positive for a sell, negative for a buy.
+  unit: JPY
+  notes: volume_mwh x 1000 x fill_price_jpy_kwh, rounded half-even to 0.01.
+- table: strategy_trades
+  column: fee_jpy
+  description: Exchange fee on the leg.
+  unit: JPY
+- table: strategy_trades
+  column: impact_jpy
+  description: Assumed price-impact cost on the leg.
+  unit: JPY
+- table: strategy_trades
+  column: degradation_jpy
+  description: Assumed battery wear cost. Charged on sell legs only, per MWh discharged.
+  unit: JPY
+- table: strategy_trades
+  column: net_jpy
+  description: gross_jpy - fee_jpy - impact_jpy - degradation_jpy.
+  unit: JPY
+- table: strategy_trades
+  column: settled_at
+  description: When the leg was settled. Null while the position is open.
+  unit: timestamptz
+
+- table: strategy_daily_pnl
+  column: id
+  description: Internal UUID primary key of one book's end-of-day record.
+- table: strategy_daily_pnl
+  column: book_id
+  description: FK to strategy_books.id.
+- table: strategy_daily_pnl
+  column: delivery_date
+  description: JST delivery day the record closes. One row per book per day, written only after the day has ended.
+  unit: date (JST)
+- table: strategy_daily_pnl
+  column: position_id
+  description: FK to strategy_positions.id for the position that was settled or marked missed.
+- table: strategy_daily_pnl
+  column: status
+  description: settled (the day was traded and closed at published prices) or missed (no position, all money columns are zero).
+- table: strategy_daily_pnl
+  column: charge_mwh
+  description: Total energy bought over the day, at the grid connection.
+  unit: MWh
+- table: strategy_daily_pnl
+  column: discharge_mwh
+  description: Total energy sold over the day, at the grid connection.
+  unit: MWh
+- table: strategy_daily_pnl
+  column: revenue_jpy
+  description: Sum of the sell legs at their fill prices.
+  unit: JPY
+- table: strategy_daily_pnl
+  column: energy_cost_jpy
+  description: Sum of the buy legs at their fill prices.
+  unit: JPY
+- table: strategy_daily_pnl
+  column: gross_pnl_jpy
+  description: revenue_jpy - energy_cost_jpy, before costs.
+  unit: JPY
+- table: strategy_daily_pnl
+  column: fee_jpy
+  description: Total exchange fees for the day.
+  unit: JPY
+- table: strategy_daily_pnl
+  column: impact_jpy
+  description: Total assumed price-impact cost for the day.
+  unit: JPY
+- table: strategy_daily_pnl
+  column: degradation_jpy
+  description: Total assumed battery wear cost for the day.
+  unit: JPY
+- table: strategy_daily_pnl
+  column: net_pnl_jpy
+  description: gross_pnl_jpy - fee_jpy - impact_jpy - degradation_jpy. The day's result, and the series every statistic is computed on.
+  unit: JPY
+  notes: Equals the exact sum of strategy_trades.net_jpy for the position.
+- table: strategy_daily_pnl
+  column: expected_net_pnl_jpy
+  description: The position's ex-ante expected net PnL, copied here for comparison with the realised figure.
+  unit: JPY
+- table: strategy_daily_pnl
+  column: perfect_foresight_net_pnl_jpy
+  description: Net PnL the same battery with the same costs would have earned had the realised prices been known in advance. An upper bound.
+  unit: JPY
+- table: strategy_daily_pnl
+  column: avg_buy_price_jpy_kwh
+  description: Volume-weighted average fill price of the buy legs.
+  unit: JPY/kWh
+- table: strategy_daily_pnl
+  column: avg_sell_price_jpy_kwh
+  description: Volume-weighted average fill price of the sell legs.
+  unit: JPY/kWh
+- table: strategy_daily_pnl
+  column: n_trades
+  description: Number of legs settled for the day.
+- table: strategy_daily_pnl
+  column: settlement_prices_jpy_kwh
+  description: The 48 published day-ahead area prices the day was settled on. Index 1 is the 00:00-00:30 JST slot. Null for missed days.
+  unit: JPY/kWh (array of 48)
+  notes: Stored with the record because jepx_spot_prices is pruned after 90 days and can be revised.
+- table: strategy_daily_pnl
+  column: prices_hash
+  description: SHA-256 of the 48 settlement prices.
+- table: strategy_daily_pnl
+  column: rolling_60d
+  description: Trailing statistics as of this day, over the last 60 calendar delivery days or since inception if shorter. JSON written by the worker.
+  notes: >-
+    Keys include n_days, n_settled, n_missed, net_pnl_sum, mean_daily_net, std_daily_net,
+    sharpe_annualised (mean / sample std of daily net x sqrt(365); null below 20 days),
+    hit_rate, max_drawdown_jpy, perfect_foresight_net_sum, capture_ratio,
+    equivalent_full_cycles and annualised_jpy_per_kw. A missed day counts as zero.
+- table: strategy_daily_pnl
+  column: settled_at
+  description: When the end-of-day record was written.
+  unit: timestamptz
+
+- table: strategy_latest_daily
+  column: book_id
+  description: FK to strategy_books.id. This view holds the most recent end-of-day record per book.
+- table: strategy_latest_daily
+  column: delivery_date
+  description: JST delivery day of the book's most recent end-of-day record.
+  unit: date (JST)
+- table: strategy_latest_daily
+  column: status
+  description: settled or missed, for that most recent day.
+- table: strategy_latest_daily
+  column: net_pnl_jpy
+  description: Net PnL of that most recent day.
+  unit: JPY
+- table: strategy_latest_daily
+  column: rolling_60d
+  description: The book's current trailing 60-day statistics (see strategy_daily_pnl.rolling_60d).
+- table: strategy_latest_daily
+  column: settled_at
+  description: When that record was written.
+  unit: timestamptz
+
+# ---------------------------------------------------------------------------
+# Asset map (migration 009, BUILD_SPEC §18). One pre-built document of every
+# generation and storage asset plus LNG terminals, rebuilt every 30 minutes.
+# Per-asset output is an allocation of reported area totals; storage fill, LNG
+# burn and implied arrivals are modelled. Only area figures, outages and the
+# weekly LNG stock are published values.
+# ---------------------------------------------------------------------------
+- table: asset_map_snapshots
+  column: id
+  description: Always 'latest'. The table holds one row, replaced in place at each refresh.
+- table: asset_map_snapshots
+  column: generated_at
+  description: When the worker built the document now stored.
+  unit: timestamptz
+- table: asset_map_snapshots
+  column: schema_version
+  description: Version of the document's layout (AssetMapSnapshot.schema_version).
+- table: asset_map_snapshots
+  column: payload_gz
+  description: The whole asset-map document as gzip-compressed UTF-8 JSON. Served to the dashboard by /api/asset-map.
+  notes: Not readable by the analyst role and opaque to SQL. Query the summary column instead.
+- table: asset_map_snapshots
+  column: payload_bytes
+  description: Size of the document before compression.
+  unit: bytes
+- table: asset_map_snapshots
+  column: summary
+  description: 'The SQL-readable part of the document (jsonb). Keys: generated_at; areas (one object per grid area with code, slot_start, demand_mw, by_fuel [fuel, output_mw], storage {pumped_net_mw, battery_net_mw, pumped_fill, battery_fill, fill_window_days}, lng_burn_t_per_h, attributed_share); lng_national {stock [week_ending, tonnes], burn_t_per_h, implied_arrivals_t_per_week}; lng_terminals (count); assets_by_kind {kind -> assets, capacity_mw, assets_with_output, output_mw}; coverage.'
+  notes: 'Area by_fuel values and demand are published by the grid operators (slot_start is the half-hour they refer to; Hokkaido runs about three days late and Okinawa has none). assets_by_kind output_mw is an allocation of those area totals to registry plants, not metered plant output. pumped_fill and battery_fill are modelled relative levels (0-1) over the trailing window, not reservoir readings. lng_burn_t_per_h is reported LNG-fired output x 0.14 t/MWh. A null means not known, never zero.'
+- table: asset_map_snapshots
+  column: updated_at
+  description: When the row was last written.
+  unit: timestamptz
+
+- table: asset_map_source_cache
+  column: key
+  description: 'Name of an upstream file the worker keeps between refreshes: gem_registry, gem_lng_terminals, hjks_units_csv, hjks_outages_csv, meti_lng_stock, or area_past:<url> for a grid operator''s file of a past month.'
+  notes: Worker-only table. Not readable by the analyst role or by signed-in users.
+- table: asset_map_source_cache
+  column: fetched_at
+  description: When the worker last read this file from its source.
+  unit: timestamptz
+- table: asset_map_source_cache
+  column: payload_gz
+  description: The file's content, gzip-compressed.
+- table: asset_map_source_cache
+  column: payload_bytes
+  description: Size of the content before compression.
+  unit: bytes
+
+- table: lng_stock_weekly
+  column: week_ending
+  description: The date the stock figure refers to (METI reports stock as of each Sunday).
+  unit: date (JST)
+- table: lng_stock_weekly
+  column: stock_tonnes
+  description: LNG held in stock for power generation by the large power utilities on that date, as published by METI/ANRE (発電用LNGの在庫状況).
+  unit: tonnes
+  notes: Published in units of 10,000 t, so values are multiples of 10,000. Covers the large utilities only, not city-gas companies or all of Japan's LNG.
+- table: lng_stock_weekly
+  column: source_published
+  description: Publication date printed on the METI PDF the current value was read from.
+  unit: date (JST)
+- table: lng_stock_weekly
+  column: first_seen_at
+  description: When the worker first stored this week.
+  unit: timestamptz
+- table: lng_stock_weekly
+  column: updated_at
+  description: When the value was last changed (only when METI revised it).
+  unit: timestamptz
