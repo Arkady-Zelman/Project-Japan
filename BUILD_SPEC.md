@@ -876,14 +876,25 @@ Fiscal year `fy` is the Japanese FY (April–March), e.g. fiscal 2023 covers 202
 
 After the price + demand + fuel + weather ingest jobs complete, `stack/build_curve.py` runs at 06:30 JST:
 
+> **Amended 2026-11-06 (pending operator sign-off): metered residual-load clearing.** Every area now publishes a metered half-hourly mix (§7.1.1, M10C L4), and the TSO balance closes: `demand = Σ fuel outputs + signed 揚水 + 連系線 (net imports) + その他`. Slots with a metered mix therefore clear the **dispatchable stack (nuclear, coal, LNG, oil) against its own metered output**. VRE, hydro, pumped storage, other renewables, battery and net imports are ¥0 must-run steps, and the seed hydro / pumped-storage units leave the curve. Each dispatchable fuel's seed units are scaled, keeping their heat-rate spread, to `max(p99 of metered output over the 14 JST days before delivery, the slot's own metered output)`. That scale may exceed 1 where the seed under-counts the fleet. A unit that generated was available by definition: this mirrors theia-jp's HJKS-vs-metered cross-check. Precedence: `generator_availability` row > metered calibration > per-unit factor > fleet default. Synthetic scarcity reserves stay in the curve unscaled. Slots without a metered mix keep the original algorithm below.
+>
+> `stack_clearing_prices.modelled_demand_mw` becomes the load on in-area supply. That equals metered demand, except where net exports plus pumping exceed in-area must-run, in which case it is higher.
+>
+> Read-only backtest, 2026-08-21 → 2026-11-05, routine slots. "Before" is the deployed model on the stored (stale) fuel prices; "after" is this amendment plus the `ingest_fuel_prices` lookback fix:
+> - RMSE moved from ¥6.8–44.7/kWh to ¥8.0–10.5/kWh, and the worst bias fell from +¥34.8 to +¥5.4.
+> - Every area improved except SK, which went from 6.8 to 9.1.
+> - The ¥3 gate is still not met. Between 55% and 99% of slots now clear on LNG, so modelled prices are nearly flat within a day while realised prices are not. Closing the remaining intraday shape error needs coupling or a bid mark-up.
+>
+> Downstream: regime residuals (§7.4) and VLSTM stack features (§7.5) shift with the stack output, so re-run MRS calibration and VLSTM training after the stack backfill.
+
 1. For each area × slot in the new ingest window:
    - Pull all `generators` for the area, joined to `generator_availability` for the slot. (M4: `generator_availability` is empty; defaults from `_DEFAULT_AVAILABILITY` in `build_curve.py` apply per fuel — nuclear 0.30, LNG CCGT 0.90, coal 0.85, oil 0.40.)
    - For each generator, compute SRMC: `(fuel_price_jpy_mwh / efficiency) + variable_om_jpy_mwh + carbon_cost`. Renewables and pumped storage get SRMC ≈ 0. Nuclear uses `variable_om_jpy_mwh` as the all-in cost (uranium is a constant in v1; see `srmc.py`). Carbon price is hardcoded to ¥0/t — Japan has no compliance market in the v1 backfill window.
-   - Solar/wind capacity is reduced to the area's actual solar/wind output for that slot (see "Capacity reduction for variable renewables" below).
+   - Solar/wind capacity is reduced to the area's actual solar/wind output for that slot (see "Capacity reduction for variable renewables" below). With a metered mix, the whole non-dispatchable side is netted instead (amendment above).
    - Sort ascending by SRMC.
    - Persist as `stack_curves.curve_jsonb` (cumulative MW and SRMC at each step).
 2. Cross with demand: the marginal unit is the one whose cumulative MW first meets `demand_mw`. Persist `stack_clearing_prices`.
-3. Hash the inputs (fuel prices + slot-level VRE + demand + generator nameplate set) into `stack_curves.inputs_hash` for cache busting.
+3. Hash the inputs (fuel prices + slot-level VRE + demand + generator nameplate set, plus must-run steps and cleared demand on metered slots) into `stack_curves.inputs_hash` for cache busting.
 
 #### Capacity reduction for variable renewables (M4 Phase 0)
 
@@ -926,6 +937,8 @@ The `regime_states.model_version` column lets multiple model_versions coexist; t
 **Scarcity-reserve constraint on the stack model.** The MRS calibration depends on `stack_clearing_prices.modelled_price_jpy_mwh` being non-NULL for as many slots as possible. Without a synthetic scarcity reserve in the merit order, peak-load slots (where demand > total dispatchable capacity) get NULL clearing price and drop out of the residual set — exactly the slots where spikes occur, the most informative for regime calibration. `stack/generators_seed.yaml` therefore includes a per-area "Scarcity reserve" generator at SRMC ¥80/kWh (matches JEPX's observed scarcity-bid ceiling); `fuel_type='biomass'` keeps the SRMC fixed via `_NEAR_ZERO_FUEL_CODES` in `srmc.py`.
 
 ### 7.5 VLSTM training (weekly, GPU)
+
+> **Paused 2026-12-17 (operator decision).** Modal refuses to deploy an app containing a GPU function until the workspace has a payment method. `train_vlstm_weekly` is therefore deployed without its GPU request and `models_weekly` reports the step as skipped; no `vlstm_train` run is written while the pause lasts. Nothing consumes the weekly model at present (none has passed its gate since November and none is active). To resume: add a payment method, restore `gpu="L4"` on `train_vlstm_weekly` and its call in `models_weekly` (`apps/worker/modal_app.py`), and redeploy.
 
 `vlstm/train.py` — Modal scheduled function, GPU `L4`, schedule `"0 17 * * 0"` (Sunday 02:00 JST = 17:00 UTC Saturday):
 
@@ -1191,6 +1204,9 @@ def agent_app():
     return build_app()
 ```
 
+> **Amendment 2026-12-17 (pending operator sign-off): the worker image pins exact versions.** `apps/worker/modal_app.py` lists its packages inline with `==` pins equal to the versions in `apps/worker/.venv`, where the test suite passes. With open lower bounds, adding one package rebuilt the image with every library at its newest release; on 2026-12-17 that brought in `sentry-sdk` 3.x, which rejects the `send_default_pii` option, and every job failed at start-up until the pins were added. Raise a pin only together with a local install and a test run.
+
+
 Tokyo region is configured at the workspace level in Modal's dashboard, not per-function.
 
 ---
@@ -1358,3 +1374,134 @@ The agent passes Milestone 9 when all seven scenarios below produce sensible out
 3. Begin Milestone 1: scaffold. Execute it. Stop and tell the operator exactly how to verify before proceeding.
 
 Go.
+
+---
+
+## 17. Strategy tracker — forward-only paper trading ledger
+
+> **Amendment 2026-12-17, pending operator sign-off.** Adds four tables (migration `008_strategy_tracker.sql`), the worker package `apps/worker/tracker/`, one Modal cron (`live_tick`, every 30 minutes; the fifth and last on the free tier), the route `/api/strategy-tracker` and a dashboard tab. Adds `scipy` as an explicit worker dependency (already installed through `statsmodels`). Nothing in §5–§11 changes.
+
+### 17.1 Purpose and rules
+
+Record what the day-ahead storage strategy would have traded, one delivery day at a time, and what it would have earned at the published prices.
+
+1. **Forward only.** A position for JST delivery day D is fixed before the JEPX day-ahead gate for D (10:00 JST on D−1). No position is ever created for a day whose gate has closed. There is no simulated or back-filled history: the ledger starts empty on the day it is deployed.
+2. **Missed days are recorded as missed.** If no decision was stored before the gate, the day gets a `missed` row with zero PnL and a reason. It is never filled in afterwards.
+3. **End-of-day record.** After D has ended and all 48 area prices are published, the position is settled once and a row is written to `strategy_daily_pnl` together with the 48 settlement prices and the trailing statistics as of that day. Days are closed strictly in date order.
+4. **Immutable.** Rows are append-only. The worker enforces rules 1–3 and so does the schema: guard triggers stamp `decided_at` and `gate_closure_at` from the database clock, refuse a late decision, refuse an end-of-day row before the day has ended, and refuse every update and delete except the one settlement step (`open → settled`, fill columns written once).
+5. **Deterministic.** Given the stored inputs, every number can be recomputed. Each position stores the 48 forecast prices, a hash of its inputs and a hash of its schedule; each end-of-day row stores the 48 settlement prices and their hash. Money is computed in decimal arithmetic, rounded half-even to ¥0.01 per leg, and day totals are exact sums of legs.
+6. **Assumptions are fixed per book.** A book's asset, forecast method and cost parameters cannot be edited. A different assumption is a new book (new `slug`), tracked from its own inception date, alongside the old one.
+
+### 17.2 The strategy (`strategy_version = bos-da-lp/1.0.0`)
+
+One book per JEPX area, each a 50 MW / 100 MWh battery: round-trip efficiency 0.85 (split evenly between charge and discharge), state of charge kept between 10% and 90%. Each day is self-contained: it starts at minimum state of charge and must end at or above it.
+
+**Decision.** In a window of 08:30–09:55 JST on D−1 the tracker builds a forecast of the 48 prices for D and solves the dispatch as a linear programme (HiGHS via `scipy.optimize.linprog`): choose grid-side charge and discharge per half-hour to maximise forecast revenue minus forecast cost minus all the costs in §17.4, subject to the power limit (also on a slot's combined throughput) and the state-of-charge limits. This is the intrinsic value of the basket-of-spreads strategy, solved exactly. Volumes are rounded down to JEPX's bid unit (0.1 MW, 0.05 MWh per half-hour) and the result is re-checked against every constraint. The schedule is a price-taking bid: fixed volumes, whatever the clearing price.
+
+**Forecast.** `daytype_mean`, `k_days = 5`: for each half-hour, the mean of the five most recent days of the same day type (weekday, Saturday, Sunday or holiday) among the last 35 days, using only delivery days strictly before D. It needs no model artefact and is reproducible from stored prices. It replaces the VLSTM forecast for this purpose because there is no VLSTM model in service (see `docs/reviews/2026-12-17-forecasting-methodology-review.md`). The method and `k` were chosen once, before inception, by the walk-forward study in `apps/worker/tracker/study.py` (60 evaluation days × 9 areas); that study is analysis only and writes nothing to the ledger. If the latest published price day is more than three days older than D, no decision is taken and the day is missed.
+
+**Settlement.** Every leg fills at the published day-ahead area price of its half-hour. `net = gross − exchange fee − price impact − degradation`.
+
+**Benchmark.** The same programme run on the realised prices gives the perfect-foresight PnL for the day (same battery, same costs). Capture ratio = net PnL ÷ perfect-foresight net PnL.
+
+### 17.3 Trailing statistics (`strategy_daily_pnl.rolling_60d`)
+
+Computed by the worker when a day is closed and stored with that day's row. The window is the last 60 calendar delivery days up to that day, or since inception if shorter; a missed day counts as zero.
+
+- `sharpe_annualised` = mean ÷ sample standard deviation of daily net PnL × √365. Shown only from 20 days; null before that or when the standard deviation is zero. Computed on yen PnL with no risk-free deduction, because a paper position has no capital base.
+- `hit_rate` = share of settled days with net PnL above zero.
+- `max_drawdown_jpy` = largest peak-to-trough fall of cumulative net PnL inside the window.
+- `capture_ratio`, `equivalent_full_cycles` (energy discharged ÷ the energy one full cycle can discharge), `annualised_jpy_per_kw` (mean daily net × 365 ÷ kW).
+
+### 17.4 Cost assumptions (`strategy_books.cost_params`)
+
+| Key | Value | Basis |
+|---|---|---|
+| `exchange_fee_jpy_kwh` | 0.03 per side | JEPX spot trading fee, ex-tax, as published by JEPX for FY2026. |
+| `price_impact_jpy_kwh` | 0.10 per side | **Assumption, not calibrated.** Allowance for a 50 MW bid moving the clearing price against itself. The backtest's default of 1.0 is a stress case. |
+| `degradation_jpy_mwh` | 2,000 per MWh discharged | **Assumption.** Cell replacement at about ¥15,000/kWh over about 7,500 full cycles is ¥2/kWh of throughput. |
+
+Not modelled, and stated on the dashboard: wheeling charges and levies on the energy lost in the round trip, consumption tax, JEPX's annual membership fee (¥360,000), imbalance charges (the schedule is assumed to be delivered exactly), capacity-market and balancing revenues, and intraday re-trading.
+
+### 17.5 Operation
+
+- `live_tick` runs every 30 minutes. A tick is idempotent: create the books if none exist (inception = the first delivery day whose decision window is still ahead), mark days whose gate passed without a decision, close ended days in order, and decide tomorrow if inside the window. Three ticks fall inside each window.
+- If today's prices are not in the database at decision time the tick runs the JEPX price ingest once. `ingest_daily` now reads a four-day UTC window for prices so the latest published day is present by 06:00 JST.
+- Every tick writes a `compute_runs` row of kind `strategy_tracker_tick`.
+- `modal run modal_app.py::tracker_preview` shows, read-only, what would be decided now.
+
+### 17.6 Changes need a new book
+
+Changing the battery, the forecast method or a cost parameter means inserting a new book. A forecaster that is a candidate to replace `daytype_mean` runs as its own book beside the baseline and is promoted on at least 60 settled days of evidence.
+
+---
+
+## 18. Asset map — live view of generation, storage and LNG assets
+
+> **Amendment 2026-12-17, pending operator sign-off.** Adds three tables (migration `009_asset_map.sql`), the worker package `apps/worker/assetmap/`, a second job inside the existing `live_tick` cron (no new cron), the route `/api/asset-map` and the dashboard tab "Assets". Adds `pypdf` (worker) and `three` (web) as dependencies. Nothing in §5–§11 changes.
+
+### 18.1 Purpose and the rule about what is known
+
+A map of Japan drawn in WebGL (three.js, no SVG) with one column per power plant, one pin per LNG import terminal, and a panel per asset, area and terminal.
+
+No public source gives per-plant output or a storage plant's state of charge in Japan. The map therefore shows what is published and marks everything else. Every number carries a basis:
+
+- `reported`: published for that asset or area by its operator.
+- `allocated`: a reported area total shared across the assets of that area.
+- `modelled`: derived from reported figures with the assumptions in §18.3.
+
+A value that is not known is `null` and is shown as "not known". It is never written as 0.
+
+### 18.2 Sources
+
+| Source | Gives | Read |
+|---|---|---|
+| Global Energy Monitor, Global Integrated Power Tracker (Sept 2026, CC BY 4.0), from a GeoParquet mirror on source.coop | Plant registry: name, owner, position, capacity, status. 11,168 assets after grouping units by site and kind | every 7 days |
+| Global Energy Monitor, Global Gas Infrastructure Tracker, LNG terminals (Oct 2026, CC BY 4.0), same mirror | 38 import terminals with regasification capacity | every 7 days |
+| JEPX HJKS (発電情報公開システム) | Unit register (519 units of 100 MW or more) and the stops and deratings in effect | register daily, outages every 55 minutes |
+| The nine grid operators' エリア需給実績 files | Half-hourly area demand and output by fuel, net pumped-storage and battery flow, curtailment | every run |
+| METI/ANRE 発電用LNGの在庫状況 (PDF) | Weekly LNG stock of the large power utilities | every 6 hours |
+| dataofjapan/land (MIT) | Prefecture outlines for the base map, built once by `apps/web/scripts/build-japan-geo.mjs` | at build time |
+
+Attribution for all of them is listed in the map's "Sources" panel. Rows that the mirror marks as coming from non-CC-BY providers are dropped.
+
+### 18.3 What is derived
+
+- **Availability (reported).** For a plant with disclosed units: capacity minus the stops and deratings in effect. A derating without a published amount leaves the unavailable capacity unknown.
+- **Asset output (allocated).** An area's reported output of a fuel X is shared across that area's assets of the matching kind in proportion to weight w (available capacity where disclosed, otherwise registry capacity): `w × min(1, X ÷ max(W, F))`, W being the sum of weights. F applies to solar, wind, hydro, geothermal and biomass only, where the registry holds part of the fleet (about a third of installed solar): it is the area's highest reported output of that fuel in the trailing 14 days. Output of plants that are not in the registry stays unattributed. Pumped storage is shared with its sign (negative is pumping).
+- **Storage fill (modelled).** Per area, stored energy is accumulated from the net pumped-storage flow over the trailing 14 days (pumping × 0.70, generation × 1; batteries × 0.85) and shown as its position between the lowest and highest level in that window. Every pumped-storage plant of an area shows the area's value. It is a relative level, not a reservoir reading.
+- **LNG burn (modelled).** Reported area LNG-fired output × 0.14 t LNG per MWh.
+- **Terminal send-out for power (allocated).** An area's burn shared across its operating terminals in proportion to regasification capacity. City-gas send-out is not included.
+- **Implied arrivals (modelled).** Latest weekly change in the METI stock plus national burn × 168 hours. A rough indication only: the stock covers the large utilities.
+
+### 18.4 Storage and serving
+
+- `asset_map_snapshots`: one row (`id = 'latest'`), replaced in place. The document (`AssetMapSnapshot`, schema in `apps/web/src/lib/assetmap/types.ts`, mirrored in `apps/worker/assetmap/models.py`) is about 4.6 MB of JSON and is stored gzip-compressed (about 0.25 MB). `summary` (jsonb) holds the per-area figures, the LNG figures and the coverage counts for SQL users. `agent_readonly` can read every column except the compressed document.
+- `asset_map_source_cache`: the worker's copies of slow-changing upstream files, with the re-read intervals of §18.2; a grid operator's file for a past month is kept 24 hours and deleted 45 days after its last read. Worker-only.
+- `lng_stock_weekly`: every week of LNG stock the worker has read, because the PDF itself shows about ten weeks.
+- `/api/asset-map` reads `generated_at` first. An unchanged snapshot is answered with `304` from its ETag. Otherwise the document is validated with zod once per snapshot per server instance and the stored gzip bytes are sent as they are. In development, when the table is missing, the route serves `apps/web/.local/asset-map.snapshot.json` (built with `python -m assetmap.snapshot --out ...`) and labels it a local snapshot. In production without a row it answers `503`.
+
+### 18.5 Operation
+
+`live_tick` runs `assetmap.publish.run_refresh()` after the tracker tick, isolated from it. One refresh takes about 45 seconds with empty caches and 20 to 26 seconds otherwise, and is audited in `compute_runs` (kind `asset_map_refresh`) with the outcome per source. When a source cannot be re-read, the older copy is used and the run says so. When the build yields no assets or no area data, the run fails and the stored snapshot is left unchanged. A newer snapshot is never replaced by an older one.
+
+### 18.6 Known limits
+
+- Grid batteries are not in the registry. They appear only as an area's net battery flow.
+- Hokkaido's area file runs about three days late; its figures are shown with their own time. Okinawa publishes no such file, so its assets have capacity but no output.
+- 13 of the 519 disclosed units (1% of their capacity) could not be matched to a registry asset and are listed in the document's coverage block.
+- The HJKS site offers one TLS 1.2 cipher suite that Python's default list leaves out. The client adds that single suite for that host; certificate and hostname checks stay on.
+- The plant registry is read from a third-party mirror of GEM's files, because GEM's own download sits behind a request form.
+- **METI's site refuses the worker's client, as measured from the build machine.** On 2026-12-17 between 04:30 and 05:20 JST every request that identified itself as `jepx-storage-ingest/1.0` (and plain `curl`) was answered 403 on every path, `robots.txt` included, while an ordinary browser on the same machine was answered 200. The worker states its identity honestly and must not be disguised as a browser. The stock reader was verified on a copy of the PDF saved earlier that day; the download itself has not succeeded through the worker's client. The first deployed run (2026-12-17 06:11 JST, from Modal) was refused in the same way, so in production the stock series is empty until weeks are entered by hand as shown below.
+  - If the download is refused, the refresh still completes: the stock series is the archived weeks (`lng_stock_weekly`), or "not known" when the archive is empty, and the document's coverage notes and the run's `sources` say so.
+  - The figure is one number a week, so it can be kept by hand from the ministry's page. The next refresh picks it up; a later successful download overwrites the same week only if METI's value differs:
+
+    ```sql
+    insert into lng_stock_weekly (week_ending, stock_tonnes, source_published)
+    values ('2026-12-13', 2480000, '2026-12-16')   -- 248 万t as of 12/13, PDF dated 12/16
+    on conflict (week_ending) do update
+      set stock_tonnes = excluded.stock_tonnes,
+          source_published = excluded.source_published,
+          updated_at = now();
+    ```
+
