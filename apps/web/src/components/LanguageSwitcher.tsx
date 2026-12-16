@@ -49,12 +49,12 @@ export function LanguageSwitcher() {
         aria-expanded={open}
         aria-label={t("nav.language")}
         onClick={() => setOpen((o) => !o)}
-        className="inline-flex items-center gap-1.5 rounded-md border border-neutral-300 px-3 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-900"
+        className="inline-flex items-center gap-1.5 rounded-md border border-neutral-300 px-2 py-1.5 text-xs font-medium sm:px-3 text-neutral-700 hover:bg-neutral-100 dark:border-neutral-700 dark:text-neutral-300 dark:hover:bg-neutral-900"
       >
         <span aria-hidden className="font-mono text-[10px] tracking-wider text-muted-foreground">
           {FLAG[current.code]}
         </span>
-        <span>{current.nativeLabel}</span>
+        <span className="hidden sm:inline">{current.nativeLabel}</span>
         <svg
           aria-hidden
           width="10"

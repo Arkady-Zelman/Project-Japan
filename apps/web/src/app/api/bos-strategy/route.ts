@@ -121,8 +121,9 @@ export async function GET(request: Request) {
       power_mw: 50,
       energy_mwh: 100,
       round_trip_eff: 0.85,
-      soc_min_pct: 10,
-      soc_max_pct: 90,
+      // Fractions, as in assets.soc_min_pct (0.10 = 10%), despite the _pct name.
+      soc_min_pct: 0.1,
+      soc_max_pct: 0.9,
     };
   }
 
@@ -142,7 +143,16 @@ export async function GET(request: Request) {
     );
   }
 
-  const result = runBoS(forward, assetSpec, { dt_hours: 0.5, corr_decay_hours: 24 });
+  let result: ReturnType<typeof runBoS>;
+  try {
+    result = runBoS(forward, assetSpec, { dt_hours: 0.5, corr_decay_hours: 24 });
+  } catch (e) {
+    // An asset whose stored limits are not fractions is refused, not valued.
+    return NextResponse.json(
+      { error: e instanceof Error ? e.message : "strategy could not be computed" },
+      { status: 422 },
+    );
+  }
 
   return NextResponse.json({
     source: forward.length > 0 ? source : "realised",
