@@ -81,7 +81,13 @@ def ingest(
         # Best-effort melt: column names match the daily file's convention.
         if "Date" not in df.columns or "Slot" not in df.columns:
             run.set_output({"skipped": "unexpected_csv_format", "cols": list(df.columns)[:6]})
-            return IngestResult(rows_inserted=0, notes="upstream format changed; ingest skipped")
+            return IngestResult(
+                source="ingest_jepx_intraday",
+                window_start=start.date(),
+                window_end=end.date(),
+                rows_inserted=0,
+                notes="upstream format changed; ingest skipped",
+            )
 
         # Build slot_start from Date + Slot (1..48, each = 30min).
         df["slot_start"] = pd.to_datetime(df["Date"]) + pd.to_timedelta(
@@ -105,14 +111,22 @@ def ingest(
                         area_code=code,
                         slot_start=slot_start,
                         slot_end=slot_end,
-                        price_jpy_kwh=float(price) if pd.notna(price) else None,
+                        price_jpy_kwh=(
+                            float(price) if price is not None and pd.notna(price) else None
+                        ),
                         volume_mwh=float(vol) if vol is not None and pd.notna(vol) else None,
                     )
                 )
 
         if not rows:
             run.set_output({"rows_inserted": 0, "notes": "no rows in window"})
-            return IngestResult(rows_inserted=0, notes="no rows in window")
+            return IngestResult(
+                source="ingest_jepx_intraday",
+                window_start=start.date(),
+                window_end=end.date(),
+                rows_inserted=0,
+                notes="no rows in window",
+            )
 
         with connect() as conn, conn.cursor() as cur:
             advisory_lock(cur, "ingest_jepx_intraday")
@@ -147,4 +161,10 @@ def ingest(
             conn.commit()
 
         run.set_output({"rows_inserted": len(data), "areas": list({r.area_code for r in rows})})
-        return IngestResult(rows_inserted=len(data), notes=None)
+        return IngestResult(
+            source="ingest_jepx_intraday",
+            window_start=start.date(),
+            window_end=end.date(),
+            rows_inserted=len(data),
+            notes=None,
+        )

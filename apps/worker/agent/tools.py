@@ -124,17 +124,15 @@ def describe_schema(args: dict, ctx: ToolContext) -> dict:
                     """
                 )
             rows = cur.fetchall()
-        output = {
-            "success": True,
-            "rows": [
-                {
-                    "table": r[0], "column": r[1],
-                    "description": r[2], "unit": r[3], "notes": r[4],
-                }
-                for r in rows
-            ],
-        }
-        run.set_output({"n_rows": len(output["rows"])})
+        described = [
+            {
+                "table": r[0], "column": r[1],
+                "description": r[2], "unit": r[3], "notes": r[4],
+            }
+            for r in rows
+        ]
+        output = {"success": True, "rows": described}
+        run.set_output({"n_rows": len(described)})
         return output
 
 
@@ -279,10 +277,18 @@ def fit_quick_model(args: dict, ctx: ToolContext) -> dict:
             if len(df) < 50:
                 return {"success": False, "error": f"need at least 50 non-null rows; got {len(df)}"}
 
-            from sklearn.ensemble import RandomForestRegressor  # local for cold-start
-            from sklearn.linear_model import LinearRegression, Ridge
-            from sklearn.metrics import r2_score
-            from sklearn.model_selection import train_test_split
+            # Local imports for cold-start. scikit-learn ships no type marker.
+            from sklearn.ensemble import (  # type: ignore[import-untyped, unused-ignore]
+                RandomForestRegressor,
+            )
+            from sklearn.linear_model import (  # type: ignore[import-untyped, unused-ignore]
+                LinearRegression,
+                Ridge,
+            )
+            from sklearn.metrics import r2_score  # type: ignore[import-untyped, unused-ignore]
+            from sklearn.model_selection import (  # type: ignore[import-untyped, unused-ignore]
+                train_test_split,
+            )
 
             X = df[features].to_numpy()
             y = df[target].to_numpy()

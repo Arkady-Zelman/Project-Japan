@@ -230,8 +230,8 @@ class JanczuraWeronMRS:
             self._fit_constant_one(start_params=None),
             self._fit_constant_one(start_params=self._biased_start_params()),
         ]
-        candidates = [c for c in candidates if c is not None]
-        if not candidates:
+        fits = [c for c in candidates if c is not None]
+        if not fits:
             return None
 
         # Score each: prefer fits with a positive-mean regime when our
@@ -253,7 +253,7 @@ class JanczuraWeronMRS:
             dist = float(np.min(np.abs(fr.means - mean_high_residual)))
             return -dist + 1e-4 * fr.log_likelihood
 
-        best = max(candidates, key=score)
+        best = max(fits, key=score)
         return best
 
     def _fit_constant_one(self, *, start_params: np.ndarray | None) -> _FitResult | None:

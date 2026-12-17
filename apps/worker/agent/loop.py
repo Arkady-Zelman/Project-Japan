@@ -139,7 +139,9 @@ async def run_agent_loop(
 
     for _iteration in range(MAX_LOOP_ITERATIONS):
         try:
-            stream = await client.chat.completions.create(
+            # messages and tools are built as plain dicts (the wire format); the
+            # SDK's TypedDict parameter types are not used in this module.
+            stream = await client.chat.completions.create(  # type: ignore[call-overload, unused-ignore]
                 model=OPENAI_MODEL,
                 messages=messages,
                 tools=tool_schemas,
