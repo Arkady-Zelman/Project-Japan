@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import io
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import httpx
 import pandas as pd
@@ -44,6 +44,13 @@ from common.retry import retry_transient
 from .models import IngestResult
 
 _FRED_CSV_BASE = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+
+# FRED stamps each monthly value on the 1st and publishes it 1-2 months
+# later, so the daily [yesterday, today) window never contains a fresh
+# observation — fuel_prices froze at the last backfill (2026-03) while FRED
+# moved on. Every run re-reads the trailing months; the UPSERT keeps that
+# idempotent and also picks up FRED revisions.
+_PUBLICATION_LOOKBACK_DAYS = 180
 
 
 @dataclass(frozen=True)
@@ -158,8 +165,8 @@ def ingest(start: date, end: date) -> IngestResult:
     """Fetch every series, project to fuel_prices rows, UPSERT.
 
     Window semantics: observations whose `observation_date` falls in
-    [start, end) are written. FRED's monthly cadence means partial-month
-    windows still pull the most recent month-start present.
+    [start − _PUBLICATION_LOOKBACK_DAYS, end) are written, so a daily
+    window still lands the months FRED has published since the last run.
     """
     with compute_run("ingest_fuel_prices") as run:
         run.set_input({"start": start.isoformat(), "end": end.isoformat()})
@@ -173,7 +180,9 @@ def ingest(start: date, end: date) -> IngestResult:
             except Exception as e:
                 errors.append(f"{spec.series_id} fetch: {e!r}")
                 continue
-            df_window = _filter_window(df, start, end)
+            df_window = _filter_window(
+                df, start - timedelta(days=_PUBLICATION_LOOKBACK_DAYS), end
+            )
             all_obs.extend(_series_to_obs(df_window, spec))
 
         with connect() as conn:

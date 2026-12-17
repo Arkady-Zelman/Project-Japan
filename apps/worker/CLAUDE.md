@@ -49,7 +49,7 @@ seed/      M2 — reference data + data dictionary loaders
 ## Stack engine discipline (post-M4)
 
 - **Generator master is hand-curated.** `stack/generators_seed.yaml` covers ~73 dispatchable units (thermal + nuclear + pumped storage + 9 hydro aggregates) across 9 areas. Capacities are nameplate; efficiencies are literature defaults per (fuel, unit_type), not unit-specific. Replace wholesale if/when an Argus/OCCTO bid book becomes available.
-- **`_DEFAULT_AVAILABILITY` in `stack/build_curve.py` is approximate** until `generator_availability` is populated. Nuclear at 0.30 is fleet-wide; a per-area override would tighten the model (TK 0%, KY ~0.5, KS ~0.4 reflect reality better).
+- **`_DEFAULT_AVAILABILITY` in `stack/build_curve.py` is now a fallback.** Slots with a metered mix scale each dispatchable fuel to the trailing-14-day p99 of its metered output (BUILD_SPEC §7.3 amendment 2026-11-06). The defaults only apply to slots without a metered mix or with under a week of history.
 - **Carbon price = ¥0/t** in `stack/srmc.py`. Lift to a constant or table when GX-ETS Phase 2 mandatory pricing activates.
 - **Bulk-fetch pattern is mandatory.** `stack/build_curve.py::_load_area_cache` does one query per (area, input table). Per-slot DB queries inside the build loop will time out the Tokyo pooler — see SESSION_LOG_2026-05-06 for the diagnostic trail.
 - **UPSERT via `cur.executemany` + `ON CONFLICT (area_id, slot_start) DO UPDATE`.** Two round-trips per chunk, regardless of chunk size.

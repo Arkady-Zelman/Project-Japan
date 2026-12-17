@@ -55,7 +55,13 @@ def ingest(
                 "rows_inserted": 0,
                 "notes": "no parsers implemented yet; operator must wire NRA + utility URLs",
             })
-            return IngestResult(rows_inserted=0, notes="parsers TODO")
+            return IngestResult(
+                source="ingest_generator_availability",
+                window_start=start.date(),
+                window_end=end.date(),
+                rows_inserted=0,
+                notes="parsers TODO",
+            )
 
         with connect() as conn, conn.cursor() as cur:
             advisory_lock(cur, "ingest_generator_availability")
@@ -74,4 +80,10 @@ def ingest(
             conn.commit()
 
         run.set_output({"rows_inserted": len(rows)})
-        return IngestResult(rows_inserted=len(rows), notes=None)
+        return IngestResult(
+            source="ingest_generator_availability",
+            window_start=start.date(),
+            window_end=end.date(),
+            rows_inserted=len(rows),
+            notes=None,
+        )

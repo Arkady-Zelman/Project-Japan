@@ -4,9 +4,15 @@ Per BUILD_SPEC §7.3:
 
   1. For each (area, slot) in the window, pull all `generators` for the area.
   2. Compute SRMC per generator using `stack/srmc.py`.
-  3. Reduce variable-renewable capacity to the slot's actual solar/wind
-     output — from `generation_mix_actuals` if present, else from
-     `stack/weather_proxy.py`.
+  3. Slots with a metered generation mix clear on residual load: the TSO
+     balance (demand = Σ fuel outputs + signed pumped storage + net
+     imports) leaves the dispatchable fleet (nuclear/coal/LNG/oil) serving
+     exactly its own metered output. VRE, hydro, pumped storage, other
+     renewables and net imports become ¥0 must-run steps, and each
+     dispatchable fuel's units are scaled to the trailing-14-day p99 of
+     its metered output (floored at the slot's own output).
+     Slots without a metered mix fall back to full demand, VRE from the
+     weather proxy, and fleet availability defaults.
   4. Sort by SRMC ascending. Build cumulative-MW curve.
   5. Find the marginal unit (first cumulative ≥ demand). Modelled price
      = its SRMC.
@@ -29,9 +35,10 @@ import bisect
 import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
+import numpy as np
 import psycopg
 
 from common.audit import compute_run
@@ -65,6 +72,25 @@ def _availability_factor(fuel_code: str) -> float:
     return _DEFAULT_AVAILABILITY.get(fuel_code, 0.85)
 
 
+# Fuels the stack dispatches when a slot has a metered mix. Everything else
+# is netted from demand as metered must-run.
+_DISPATCHABLE_FUELS = frozenset({"nuclear", "coal", "lng_ccgt", "lng_steam", "oil"})
+# `火力(LNG)` covers every LNG unit, so steam units calibrate against lng_ccgt.
+_METERED_FUEL = {"lng_steam": "lng_ccgt"}
+
+# Available MW per dispatchable fuel = p99 of metered output over the 14 JST
+# days before the delivery day (David M.'s calibration for theia-jp).
+_AVAILABILITY_WINDOW_DAYS = 14
+_AVAILABILITY_QUANTILE = 0.99
+_MIN_AVAILABILITY_OBS = 7 * 24  # A week of hourly data; below this use defaults.
+
+_JST = timedelta(hours=9)
+
+
+def _jst_day(ts: datetime) -> date:
+    return (ts + _JST).date()
+
+
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
@@ -80,6 +106,23 @@ class _GeneratorRow:
     variable_om_jpy_mwh: float | None
     co2_intensity_t_mwh: float | None
     availability_factor: float | None  # Per-unit override; falls back to fleet default.
+    synthetic: bool = False  # Scarcity backstop — never calibrated or netted.
+
+    def default_available_mw(self) -> float:
+        factor = (
+            self.availability_factor
+            if self.availability_factor is not None
+            else _availability_factor(self.fuel_code)
+        )
+        return self.capacity_mw * factor
+
+    @property
+    def metered_fuel(self) -> str:
+        return _METERED_FUEL.get(self.fuel_code, self.fuel_code)
+
+    @property
+    def dispatchable(self) -> bool:
+        return not self.synthetic and self.fuel_code in _DISPATCHABLE_FUELS
 
 
 @dataclass
@@ -102,6 +145,17 @@ class _AreaCache:
     # Per-generator availability (MW available at slot). When present, beats
     # per-unit metadata.availability_factor and fleet-wide defaults.
     availability_by_gen_ts: dict[tuple[str, datetime], float]
+    # Full metered mix: dict[ts → {fuel_code: output_mw}], non-null values only.
+    # Starts `_AVAILABILITY_WINDOW_DAYS` before the window for calibration.
+    mix_by_ts: dict[datetime, dict[str, float]] = field(default_factory=dict)
+    # Metered output per (JST delivery day, fuel) — feeds the trailing p99.
+    mix_by_day_fuel: dict[tuple[date, str], list[float]] = field(default_factory=dict)
+    available_mw_memo: dict[tuple[date, str], float | None] = field(default_factory=dict)
+
+    @property
+    def stacked_fuels(self) -> set[str]:
+        """Metered fuel codes that have seed units in this area's stack."""
+        return {g.metered_fuel for g in self.generators if g.dispatchable}
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +168,8 @@ def _load_generators(cur: psycopg.Cursor, area_id: str) -> list[_GeneratorRow]:
         """
         select g.id::text, g.name, ft.code, g.capacity_mw, g.efficiency,
                g.variable_om_jpy_mwh, g.co2_intensity_t_mwh,
-               (g.metadata->>'availability_factor')::numeric
+               (g.metadata->>'availability_factor')::numeric,
+               g.operator = 'synthetic'
         from generators g
         join fuel_types ft on ft.id = g.fuel_type_id
         where g.area_id = %s
@@ -129,6 +184,7 @@ def _load_generators(cur: psycopg.Cursor, area_id: str) -> list[_GeneratorRow]:
             variable_om_jpy_mwh=float(r[5]) if r[5] is not None else None,
             co2_intensity_t_mwh=float(r[6]) if r[6] is not None else None,
             availability_factor=float(r[7]) if r[7] is not None else None,
+            synthetic=bool(r[8]),
         )
         for r in cur.fetchall()
     ]
@@ -171,19 +227,27 @@ def _load_area_cache(
             float(wind) if wind is not None else None,
         )
 
-    # Solar/wind actuals from generation_mix_actuals.
+    # Metered mix from generation_mix_actuals, reaching back far enough for
+    # the trailing availability window. Solar/wind also feed the legacy path.
+    history_start = start - timedelta(days=_AVAILABILITY_WINDOW_DAYS + 1)
     cur.execute(
         """
         select m.slot_start, ft.code, m.output_mw
         from generation_mix_actuals m join fuel_types ft on ft.id=m.fuel_type_id
         where m.area_id=%s and m.slot_start >= %s and m.slot_start < %s
-          and ft.code in ('solar','wind')
         """,
-        (area_id, start, end),
+        (area_id, history_start, end),
     )
     vre_actuals: dict[datetime, dict[str, float | None]] = {}
+    mix_by_ts: dict[datetime, dict[str, float]] = {}
+    mix_by_day_fuel: dict[tuple[date, str], list[float]] = {}
     for ts, code, mw in cur.fetchall():
-        vre_actuals.setdefault(ts, {})[code] = float(mw) if mw is not None else None
+        if code in ("solar", "wind") and ts >= start:
+            vre_actuals.setdefault(ts, {})[code] = float(mw) if mw is not None else None
+        if mw is None:
+            continue
+        mix_by_ts.setdefault(ts, {})[code] = float(mw)
+        mix_by_day_fuel.setdefault((_jst_day(ts), code), []).append(float(mw))
 
     # Per-generator availability (M10C L9). Optional table; falls back to
     # per-unit metadata.availability_factor or fleet-wide _DEFAULT_AVAILABILITY.
@@ -223,6 +287,8 @@ def _load_area_cache(
         vre_actuals_by_ts=vre_actuals,
         demand_by_ts=demand_by_ts,
         availability_by_gen_ts=availability_by_gen_ts,
+        mix_by_ts=mix_by_ts,
+        mix_by_day_fuel=mix_by_day_fuel,
     )
 
 
@@ -307,6 +373,101 @@ def _slot_inputs(
     return demand, solar_mw + wind_mw, vre_src, fuel_jpy
 
 
+def _metered_mix(cache: _AreaCache, slot: datetime) -> dict[str, float] | None:
+    """The slot's metered mix, or None unless every stacked fuel is reported."""
+    mix = cache.mix_by_ts.get(slot)
+    if mix is None:
+        rounded = slot.replace(minute=0, second=0, microsecond=0)
+        if rounded != slot:
+            mix = cache.mix_by_ts.get(rounded)
+    if not mix or not cache.stacked_fuels or not cache.stacked_fuels <= mix.keys():
+        return None
+    return mix
+
+
+def _metered_available_mw(cache: _AreaCache, slot: datetime, fuel_code: str) -> float | None:
+    """Trailing p99 of metered output for one fuel; None if history is thin.
+
+    Window is the 14 JST days *before* the slot's delivery day, so the
+    estimate never sees the day being cleared.
+    """
+    day = _jst_day(slot)
+    key = (day, fuel_code)
+    if key not in cache.available_mw_memo:
+        values = [
+            v
+            for k in range(1, _AVAILABILITY_WINDOW_DAYS + 1)
+            for v in cache.mix_by_day_fuel.get((day - timedelta(days=k), fuel_code), ())
+        ]
+        cache.available_mw_memo[key] = (
+            float(np.quantile(values, _AVAILABILITY_QUANTILE))
+            if len(values) >= _MIN_AVAILABILITY_OBS else None
+        )
+    return cache.available_mw_memo[key]
+
+
+def _metered_stack_mw(
+    cache: _AreaCache, slot: datetime, mix: dict[str, float]
+) -> dict[str, float]:
+    """Effective MW per dispatchable generator id, scaled to metered availability.
+
+    Each fuel's seed units keep their relative sizes (and so their heat-rate
+    spread) but sum to max(trailing p99, this slot's metered output): a fuel
+    that generated in the slot was by definition available. The scale can
+    exceed 1 where the seed list under-counts the real fleet.
+    """
+    by_fuel: dict[str, list[_GeneratorRow]] = {}
+    for g in cache.generators:
+        if g.dispatchable:
+            by_fuel.setdefault(g.metered_fuel, []).append(g)
+
+    out: dict[str, float] = {}
+    for fuel, gens in by_fuel.items():
+        nameplate = sum(g.capacity_mw for g in gens)
+        if nameplate <= 0:
+            continue
+        base = _metered_available_mw(cache, slot, fuel)
+        if base is None:
+            base = sum(g.default_available_mw() for g in gens)
+        scale = max(base, mix.get(fuel, 0.0)) / nameplate
+        for g in gens:
+            out[g.id] = g.capacity_mw * scale
+    return out
+
+
+def _metered_must_run(
+    cache: _AreaCache, demand: float | None, mix: dict[str, float]
+) -> tuple[list[tuple[str, str, float]], float]:
+    """Return (¥0 must-run steps as (fuel_code, name, mw), cleared demand).
+
+    The dispatchable stack must serve its own metered output R. The TSO
+    balance gives demand − R = VRE + hydro + pumped storage (net) + other
+    renewables + net imports; the parts we store are shown as named steps
+    and the remainder (net imports, pumping, unmapped thermal) as a balance
+    step. A negative balance — net exports or pumping beyond in-area
+    must-run — raises the cleared demand above metered demand instead.
+    """
+    stacked = cache.stacked_fuels
+    residual = sum(mix[f] for f in stacked)
+    vre = max(mix.get("solar", 0.0), 0.0) + max(mix.get("wind", 0.0), 0.0)
+    hydro = max(mix.get("hydro", 0.0), 0.0) + max(mix.get("pumped_storage", 0.0), 0.0)
+    other = sum(
+        max(mw, 0.0) for f, mw in mix.items()
+        if f not in stacked and f not in {"solar", "wind", "hydro", "pumped_storage"}
+    )
+    steps = [
+        ("vre", "VRE (actuals)", vre),
+        ("hydro", "Hydro + pumped storage (metered)", hydro),
+        ("other", "Other must-run (metered)", other),
+    ]
+    if demand is not None:
+        balance = demand - residual - vre - hydro - other
+        if balance > 0:
+            steps.append(("other", "Net imports + unmapped (balance)", balance))
+    steps = [s for s in steps if s[2] > 0]
+    return steps, residual + sum(mw for _, _, mw in steps)
+
+
 # ---------------------------------------------------------------------------
 # Curve builder — pure function, no I/O
 # ---------------------------------------------------------------------------
@@ -319,12 +480,22 @@ def _build_payload(
     vre_mw: float,
     vre_src: str,
     fuel_jpy: dict[str, float],
-) -> tuple[list[dict], float | None, str | None, str]:
-    """Return (curve_steps, modelled_price_jpy_mwh, marginal_unit_id, inputs_hash)."""
+    mix: dict[str, float] | None = None,
+) -> tuple[list[dict], float | None, str | None, str, float | None]:
+    """Return (curve_steps, modelled_price_jpy_mwh, marginal_unit_id,
+    inputs_hash, cleared_demand_mw).
+
+    With a metered `mix` the curve clears residual load (module docstring,
+    step 3); without one it is the full-demand stack with VRE as the only
+    ¥0 step.
+    """
     units: list[tuple[_GeneratorRow, float, float]] = []
     from .models import Generator as _GenModel
 
+    metered_mw = _metered_stack_mw(cache, slot, mix) if mix is not None else {}
     for g in cache.generators:
+        if mix is not None and not g.synthetic and not g.dispatchable:
+            continue  # Hydro / pumped storage / renewables: already in must-run.
         thermal = fuel_jpy.get(g.fuel_code)
         if thermal is None and g.fuel_code in {"lng_ccgt", "lng_steam"}:
             thermal = fuel_jpy.get("lng_ccgt") or fuel_jpy.get("lng_steam")
@@ -338,33 +509,37 @@ def _build_payload(
             co2_intensity_t_mwh=g.co2_intensity_t_mwh,
         )
         s = srmc.srmc_jpy_mwh(gen_proxy, fuel_price_jpy_mwh_thermal=thermal)
-        # Time-varying availability (M10C L9) beats per-unit override beats
-        # fleet default. SESSION_LOG_2026-05-07 explains the rationale for the
-        # legacy per-area nuclear overrides.
+        # Time-varying availability (M10C L9) beats metered calibration beats
+        # per-unit override beats fleet default. SESSION_LOG_2026-05-07
+        # explains the rationale for the legacy per-area nuclear overrides.
         explicit_mw = cache.availability_by_gen_ts.get((g.id, slot))
         if explicit_mw is not None:
             eff_mw = explicit_mw
+        elif g.id in metered_mw:
+            eff_mw = metered_mw[g.id]
         else:
-            avail = (
-                g.availability_factor
-                if g.availability_factor is not None
-                else _availability_factor(g.fuel_code)
-            )
-            eff_mw = g.capacity_mw * avail
+            eff_mw = g.default_available_mw()
         units.append((g, s, eff_mw))
 
     units.sort(key=lambda x: x[1])
 
+    cleared_demand: float | None
+    if mix is not None:
+        must_run, cleared_demand = _metered_must_run(cache, demand, mix)
+    else:
+        must_run = [("vre", f"VRE ({vre_src})", vre_mw)] if vre_mw > 0 else []
+        cleared_demand = demand
+
     cumulative = 0.0
     steps: list[dict] = []
-    if vre_mw > 0:
-        cumulative += vre_mw
+    for fuel_code, name, mw in must_run:
+        cumulative += mw
         steps.append({
             "mw_cumulative": round(cumulative, 2),
             "srmc_jpy_mwh": 0.0,
             "generator_id": None,
-            "fuel_code": "vre",
-            "name": f"VRE ({vre_src})",
+            "fuel_code": fuel_code,
+            "name": name,
         })
     for g, s, eff_mw in units:
         cumulative += eff_mw
@@ -378,23 +553,27 @@ def _build_payload(
 
     marginal_id: str | None = None
     modelled_price: float | None = None
-    if demand is not None and demand > 0:
+    if cleared_demand is not None and cleared_demand > 0:
         for step in steps:
-            if step["mw_cumulative"] >= demand:
+            if step["mw_cumulative"] >= cleared_demand:
                 marginal_id = step["generator_id"]
                 modelled_price = step["srmc_jpy_mwh"]
                 break
 
-    h = hashlib.blake2b(digest_size=16)
-    h.update(json.dumps({
+    hashed: dict = {
         "fuels": sorted(fuel_jpy.items()),
         "demand": demand,
         "vre": round(vre_mw, 2),
         # Hash on (id, effective_mw) — availability changes alter eff_mw
         # without touching nameplate capacity, so we must include eff_mw.
         "gen_set": sorted((g.id, round(eff_mw, 2)) for g, _, eff_mw in units),
-    }, sort_keys=True, default=str).encode())
-    return steps, modelled_price, marginal_id, h.hexdigest()
+    }
+    if mix is not None:
+        hashed["must_run"] = [(code, round(mw, 2)) for code, _, mw in must_run]
+        hashed["cleared_demand"] = cleared_demand
+    h = hashlib.blake2b(digest_size=16)
+    h.update(json.dumps(hashed, sort_keys=True, default=str).encode())
+    return steps, modelled_price, marginal_id, h.hexdigest(), cleared_demand
 
 
 # ---------------------------------------------------------------------------
@@ -511,10 +690,15 @@ def build_window(
                     rows: list[tuple] = []
                     for slot in slots:
                         demand, vre_mw, vre_src, fuel_jpy = _slot_inputs(cache, slot)
-                        steps, model_price, marginal_id, inputs_hash = _build_payload(
-                            cache, slot, demand, vre_mw, vre_src, fuel_jpy
+                        steps, model_price, marginal_id, inputs_hash, cleared = (
+                            _build_payload(
+                                cache, slot, demand, vre_mw, vre_src, fuel_jpy,
+                                mix=_metered_mix(cache, slot),
+                            )
                         )
-                        rows.append((slot, steps, model_price, demand, marginal_id, inputs_hash))
+                        rows.append(
+                            (slot, steps, model_price, cleared, marginal_id, inputs_hash)
+                        )
 
                     # Chunked UPSERT to keep transactions reasonable.
                     area_writes = 0
