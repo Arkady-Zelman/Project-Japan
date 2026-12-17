@@ -20,8 +20,8 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
-import pyarrow as pa
-import pyarrow.parquet as pq
+import pyarrow as pa  # type: ignore[import-untyped, unused-ignore]
+import pyarrow.parquet as pq  # type: ignore[import-untyped, unused-ignore]
 from pydantic import BaseModel, ConfigDict
 
 from common.retry import retry_transient
