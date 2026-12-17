@@ -1485,6 +1485,16 @@ Attribution for all of them is listed in the map's "Sources" panel. Rows that th
 
 `live_tick` runs `assetmap.publish.run_refresh()` after the tracker tick, isolated from it. One refresh takes about 45 seconds with empty caches and 20 to 26 seconds otherwise, and is audited in `compute_runs` (kind `asset_map_refresh`) with the outcome per source. When a source cannot be re-read, the older copy is used and the run says so. When the build yields no assets or no area data, the run fails and the stored snapshot is left unchanged. A newer snapshot is never replaced by an older one.
 
+**Time limits (amended 2026-12-17 after an outage).** A refresh must end well inside the worker's 15-minute function limit whatever an upstream site does:
+
+- Every source read has a wall-clock deadline: 90 s when an older copy exists, 240 s for the very first read. A reader still waiting after that is abandoned and the older copy is used.
+- The grid operators' files are read with one attempt and short waits (8 s to connect, 20 s between bytes), all areas at once, within a shared budget of 75 s. The nightly ingest's reader (120 s, five attempts) is not used here.
+- Each current area file is kept in `asset_map_source_cache` (key `area_now:<url>`). It is re-read on every run; when its site does not answer, the area keeps the figures of the last copy, shown with their own time, and the document's coverage notes name the site. An unchanged file is not written again.
+- A site that does not answer is not asked for last month's file as well.
+- A `running` audit row of this job older than 20 minutes belongs to a run the platform cut off; the next run closes it as failed.
+
+What happened: on 2026-12-17 from 20:30 JST Kyushu's site stopped answering. The reader waited 120 s five times per file, three consecutive runs hit the function limit and left no result, and the map stayed 90 minutes old until the rules above were deployed (worker v7).
+
 ### 18.6 Known limits
 
 - Grid batteries are not in the registry. They appear only as an area's net battery flow.

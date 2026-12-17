@@ -8,8 +8,11 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
+from assetmap import area_live
+from assetmap.area_live import AreaSeries
 from assetmap.lng import StockResult, StockWeek
 from assetmap.publish import (
+    NOW_FILE_PREFIX,
     PAST_FILE_PREFIX,
     PAST_FILE_TTL,
     STOCK_WEEKS_SHOWN,
@@ -21,6 +24,7 @@ from assetmap.publish import (
     make_fetchers,
     merge_stock,
     source_report,
+    stale_file_notes,
     ttl_for,
 )
 
@@ -191,3 +195,134 @@ def test_stock_failure_with_an_empty_archive_still_raises(monkeypatch) -> None:
     monkeypatch.setattr("assetmap.publish.lng.load_stock", down)
     with pytest.raises(ConnectionError):
         make_fetchers(_cache(None), [], {}).stock()
+
+
+# --- current area files and the time budget (the Kyushu outage of 2026-12-17) ---
+
+NOW_URL = "https://www.example.invalid/td_area_jukyu/csv/eria_jukyu_202612_09.csv"
+NOW_KEY = NOW_FILE_PREFIX + NOW_URL
+
+
+def _now_cache(raw: bytes = b"11:00 copy") -> SourceCache:
+    entry = CacheEntry(fetched_at=NOW - timedelta(minutes=30), raw=raw)
+    return SourceCache(now=NOW, entries={NOW_KEY: entry})
+
+
+def test_a_current_area_file_is_read_again_on_every_run() -> None:
+    assert ttl_for(NOW_KEY) == timedelta(0)
+    c = _now_cache()
+    assert c.get(NOW_KEY, lambda: b"11:30 copy") == b"11:30 copy"
+    assert c.status[NOW_KEY] == "fetched"
+    assert c.fresh == {NOW_KEY: b"11:30 copy"}
+
+
+def test_a_current_file_that_did_not_change_is_not_written_again() -> None:
+    c = _now_cache(b"same")
+    assert c.get(NOW_KEY, lambda: b"same") == b"same"
+    assert c.status[NOW_KEY] == "fetched"
+    assert c.fresh == {}
+
+
+def test_a_site_that_does_not_answer_leaves_its_area_on_the_last_copy() -> None:
+    c = _now_cache()
+    assert c.get(NOW_KEY, _boom) == b"11:00 copy"
+    assert c.status[NOW_KEY].startswith("stale: re-read failed (TimeoutError)")
+    assert source_report(c.status) == {"area_current_files": {"stale": 1}}
+    (note,) = stale_file_notes(c.status)
+    assert "www.example.invalid did not answer" in note
+    assert "2026-12-16T23:30" in note  # the time of the copy that is shown
+
+
+def test_a_site_that_never_answered_has_no_copy_to_fall_back_on() -> None:
+    c = SourceCache(now=NOW, entries={})
+    with pytest.raises(TimeoutError):
+        c.get(NOW_KEY, _boom)
+    assert source_report(c.status) == {"area_current_files": {"failed": 1}}
+    assert stale_file_notes(c.status) == []
+
+
+def test_areas_are_read_together_and_a_stalled_one_costs_only_itself(monkeypatch) -> None:
+    import threading
+    import time
+
+    release = threading.Event()
+
+    def read_area(area, now, fetch=None, fetch_past=None):  # noqa: ANN001, ANN202
+        if area == "KY":
+            release.wait(timeout=10)  # a site that does not answer
+        return AreaSeries(area=area, slots=[], urls=[f"read:{area}"], errors=[])
+
+    monkeypatch.setattr("assetmap.publish.area_live.read_area", read_area)
+    monkeypatch.setattr("assetmap.publish.AREA_READ_BUDGET_S", 0.4)
+    f = make_fetchers(SourceCache(now=NOW, entries={}), [], {})
+    t0 = time.monotonic()
+    try:
+        assert f.area("TK", NOW).urls == ["read:TK"]
+        assert f.area("HK", NOW).urls == ["read:HK"]
+        with pytest.raises(TimeoutError, match="KY"):
+            f.area("KY", NOW)
+        assert f.area("KS", NOW).urls == ["read:KS"]  # the others are unaffected, also afterwards
+        assert time.monotonic() - t0 < 3.0  # nowhere near the ten seconds Kyushu would take
+    finally:
+        release.set()
+
+
+def test_the_live_reader_makes_one_attempt_with_short_waits() -> None:
+    # The nightly ingest's reader retries five times with a 120 s wait; this one must not.
+    assert not hasattr(area_live.fetch_text, "__wrapped__")
+    connect, read = area_live.LIVE_TIMEOUT.connect, area_live.LIVE_TIMEOUT.read
+    assert connect is not None and read is not None
+    assert connect <= 10 and read <= 30
+    # Two files (this month and last) must fit inside the budget for all areas.
+    from assetmap.publish import AREA_READ_BUDGET_S
+
+    assert 2 * (connect + read) < AREA_READ_BUDGET_S
+
+
+def test_a_reader_that_never_returns_is_abandoned_and_the_last_copy_is_used(monkeypatch) -> None:
+    import threading
+
+    release = threading.Event()
+    monkeypatch.setattr("assetmap.publish.READ_DEADLINE_WITH_COPY_S", 0.2)
+
+    def hangs() -> bytes:
+        release.wait(timeout=10)
+        return b"too late"
+
+    c = _cache(timedelta(hours=5))
+    try:
+        assert c.get(KEY, hangs) == b"old"
+        assert c.status[KEY].startswith("stale: re-read failed (TimeoutError)")
+        assert c.fresh == {}
+    finally:
+        release.set()
+
+
+def test_a_first_read_gets_the_longer_deadline(monkeypatch) -> None:
+    waits: list[float] = []
+
+    def spy(fn, seconds):  # noqa: ANN001, ANN202
+        waits.append(seconds)
+        return fn()
+
+    monkeypatch.setattr("assetmap.publish.call_with_deadline", spy)
+    monkeypatch.setattr("assetmap.publish.READ_DEADLINE_FIRST_S", 240.0)
+    monkeypatch.setattr("assetmap.publish.READ_DEADLINE_WITH_COPY_S", 90.0)
+    _cache(None).get(KEY, lambda: b"x")
+    _cache(timedelta(hours=5)).get(KEY, lambda: b"x")
+    assert waits == [240.0, 90.0]
+
+
+def test_a_file_the_operator_has_not_published_yet_is_not_counted_as_a_failure() -> None:
+    import httpx
+
+    def not_found() -> bytes:
+        request = httpx.Request("GET", NOW_URL)
+        response = httpx.Response(404, request=request)
+        raise httpx.HTTPStatusError("404", request=request, response=response)
+
+    c = SourceCache(now=NOW, entries={})
+    with pytest.raises(httpx.HTTPStatusError):
+        c.get(NOW_KEY, not_found)
+    assert c.status[NOW_KEY] == "failed: HTTP 404, and there is no older copy"
+    assert source_report(c.status) == {"area_current_files": {"not published yet": 1}}

@@ -31,11 +31,16 @@ from __future__ import annotations
 import gzip
 import json
 import sys
+import threading
+import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, TypeVar
 
+import httpx
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ValidationError
 
@@ -44,6 +49,8 @@ from common.db import connect
 from common.lock import advisory_lock
 
 from . import area_live, hjks, lng, registry
+from .area_live import AreaSeries
+from .areas import AREA_ORDER
 from .lng import StockResult, StockWeek, TerminalLoad
 from .models import AssetMapSnapshot
 from .registry import RegistryLoad
@@ -65,15 +72,64 @@ PAST_FILE_PREFIX = "area_past:"
 PAST_FILE_TTL = timedelta(hours=24)
 PAST_FILE_KEEP = timedelta(days=45)
 
+# Grid operators' current files, one cache row per URL. They are re-read on
+# every run; the stored copy is only the fallback for a run in which the
+# operator's site does not answer, so the area keeps its last published
+# figures (shown with their own time) instead of going blank.
+NOW_FILE_PREFIX = "area_now:"
+NOW_FILE_TTL = timedelta(0)
+
+# All areas are read at once and together get this long. One site that does not
+# answer costs its own area, not the run.
+AREA_READ_BUDGET_S = 75.0
+
+# Longest wait for one source read, whatever the reader's own timeouts and
+# retries add up to. With an older copy to fall back on the wait is short; the
+# very first read of a source (nothing to fall back on) gets longer.
+READ_DEADLINE_WITH_COPY_S = 90.0
+READ_DEADLINE_FIRST_S = 240.0
+
+# A run the platform cuts off never reaches the audit's exit; after this long a
+# `running` row of this kind is closed as failed by the next run.
+CUT_OFF_AFTER = timedelta(minutes=20)
+
 
 def ttl_for(key: str) -> timedelta:
-    return PAST_FILE_TTL if key.startswith(PAST_FILE_PREFIX) else TTL[key]
+    if key.startswith(PAST_FILE_PREFIX):
+        return PAST_FILE_TTL
+    if key.startswith(NOW_FILE_PREFIX):
+        return NOW_FILE_TTL
+    return TTL[key]
 
 
 # Weeks of LNG stock carried in the document (the PDF itself shows about ten).
 STOCK_WEEKS_SHOWN = 26
 
 M = TypeVar("M", bound=BaseModel)
+T = TypeVar("T")
+
+
+def call_with_deadline(fn: Callable[[], T], seconds: float) -> T:
+    """Run `fn` on a helper thread and stop waiting for it after `seconds`.
+
+    A reader that is still waiting on a site that does not answer is left to
+    end on its own; the run goes on without it."""
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as e:  # noqa: BLE001 - handed back to the caller below
+            box["error"] = e
+
+    t = threading.Thread(target=run, daemon=True, name="source-read")
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        raise TimeoutError(f"no answer within {seconds:.0f} s")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]  # type: ignore[no-any-return]
 
 
 def gz(raw: bytes) -> bytes:
@@ -112,18 +168,23 @@ class SourceCache:
         if have is not None and self.now - have.fetched_at < ttl_for(key):
             self.status[key] = "cached"
             return have.raw
+        deadline = READ_DEADLINE_WITH_COPY_S if have is not None else READ_DEADLINE_FIRST_S
         try:
-            raw = fetch()
+            raw = call_with_deadline(fetch, deadline)
         except Exception as e:  # noqa: BLE001 - degrade to the older copy
+            why = type(e).__name__
+            if isinstance(e, httpx.HTTPStatusError):
+                why = f"HTTP {e.response.status_code}"
             if have is None:
-                self.status[key] = f"failed: {type(e).__name__}, and there is no older copy"
+                self.status[key] = f"failed: {why}, and there is no older copy"
                 raise
             self.status[key] = (
-                f"stale: re-read failed ({type(e).__name__}); using the copy fetched "
+                f"stale: re-read failed ({why}); using the copy fetched "
                 f"{have.fetched_at.astimezone(UTC).isoformat(timespec='minutes')}"
             )
             return have.raw
-        self.fresh[key] = raw
+        if not (key.startswith(NOW_FILE_PREFIX) and have is not None and raw == have.raw):
+            self.fresh[key] = raw  # an unchanged current file is not written again
         self.status[key] = "fetched"
         return raw
 
@@ -193,6 +254,33 @@ def make_fetchers(
         )
         return raw.decode("utf-8")
 
+    def current_file(url: str, encoding: str) -> str:
+        raw = cache.get(
+            NOW_FILE_PREFIX + url,
+            lambda: area_live.fetch_text(url, encoding).encode("utf-8"),
+        )
+        return raw.decode("utf-8")
+
+    # The first request for any area starts the reads of all of them.
+    reads: dict[str, Future[AreaSeries]] = {}
+    started: list[float] = []
+
+    def area(code: str, now: datetime) -> AreaSeries:
+        if not reads:
+            started.append(time.monotonic())
+            pool = ThreadPoolExecutor(max_workers=len(AREA_ORDER), thread_name_prefix="area")
+            for c in AREA_ORDER:
+                reads[c] = pool.submit(area_live.read_area, c, now, current_file, past_file)
+            pool.shutdown(wait=False)
+        left = AREA_READ_BUDGET_S - (time.monotonic() - started[0])
+        try:
+            return reads[code].result(timeout=max(left, 0.05))
+        except FutureTimeout:
+            raise TimeoutError(
+                f"{code}: the grid operator's files were not read within "
+                f"{AREA_READ_BUDGET_S:.0f} s"
+            ) from None
+
     return Fetchers(
         registry=lambda: cache.model("gem_registry", RegistryLoad, registry.load_registry),
         terminals=lambda: cache.model("gem_lng_terminals", TerminalLoad, lng.load_terminals),
@@ -200,7 +288,7 @@ def make_fetchers(
         hjks_outages=lambda now: cache.get(
             "hjks_outages_csv", lambda: hjks.fetch_outages_csv(now)
         ),
-        area=lambda code, now: area_live.read_area(code, now, fetch_past=past_file),
+        area=area,
         stock=stock,
     )
 
@@ -236,12 +324,35 @@ def summarise(snap: AssetMapSnapshot) -> dict[str, Any]:
 
 
 def source_report(status: dict[str, str]) -> dict[str, Any]:
-    """Per-source outcome of a run; past-month area files are counted, not listed."""
-    out: dict[str, Any] = {k: v for k, v in status.items() if not k.startswith(PAST_FILE_PREFIX)}
-    past = [v.split(":")[0] for k, v in status.items() if k.startswith(PAST_FILE_PREFIX)]
-    if past:
-        out["area_past_files"] = {v: past.count(v) for v in sorted(set(past))}
+    """Per-source outcome of a run; the grid operators' files are counted, not listed."""
+    per_file = (PAST_FILE_PREFIX, NOW_FILE_PREFIX)
+    out: dict[str, Any] = {k: v for k, v in status.items() if not k.startswith(per_file)}
+    counted = ((NOW_FILE_PREFIX, "area_current_files"), (PAST_FILE_PREFIX, "area_past_files"))
+
+    def outcome(v: str) -> str:
+        # A day or month the operator has not published yet answers 404: not a failure.
+        return "not published yet" if v.startswith("failed: HTTP 404") else v.split(":")[0]
+
+    for prefix, name in counted:
+        seen = [outcome(v) for k, v in status.items() if k.startswith(prefix)]
+        if seen:
+            out[name] = {v: seen.count(v) for v in sorted(set(seen))}
     return out
+
+
+def stale_file_notes(status: dict[str, str]) -> list[str]:
+    """One coverage note per current file that is being served from its older copy."""
+    notes = []
+    for key, value in sorted(status.items()):
+        if key.startswith(NOW_FILE_PREFIX) and value.startswith("stale"):
+            url = key[len(NOW_FILE_PREFIX):]
+            host = url.split("/")[2] if "//" in url else url
+            copy_time = value.rsplit(" ", 1)[-1]
+            notes.append(
+                f"{host} did not answer at this refresh; its area shows the figures read "
+                f"at {copy_time}."
+            )
+    return notes
 
 
 def encode(snap: AssetMapSnapshot) -> bytes:
@@ -297,10 +408,11 @@ def _store(
             (key, now, gz(data), len(data)),
         )
 
-    cur.execute(
-        "delete from asset_map_source_cache where key like %s and fetched_at < %s",
-        (PAST_FILE_PREFIX + "%", now - PAST_FILE_KEEP),
-    )
+    for prefix in (PAST_FILE_PREFIX, NOW_FILE_PREFIX):
+        cur.execute(
+            "delete from asset_map_source_cache where key like %s and fetched_at < %s",
+            (prefix + "%", now - PAST_FILE_KEEP),
+        )
 
     stock_rows = 0
     if fresh_stock is not None and fresh_stock.weeks:
@@ -342,9 +454,35 @@ def _store(
     return {"stored": stored, "payload_gz_bytes": len(blob), "stock_weeks_read": stock_rows}
 
 
+def close_cut_off_runs() -> int:
+    """Close `running` audit rows of this job that can no longer finish.
+
+    A run the platform cuts off (function timeout) never reaches the audit's
+    exit handler, so its row would say `running` for ever."""
+    with connect(autocommit=True) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                update compute_runs
+                   set status = 'failed', error = %s
+                 where kind = %s and status = 'running' and created_at < now() - %s::interval
+                """,
+                (
+                    "no result: the run was cut off before it finished (function timeout)",
+                    KIND,
+                    f"{int(CUT_OFF_AFTER.total_seconds())} seconds",
+                ),
+            )
+            return int(cur.rowcount)
+
+
 def run_refresh(now: datetime | None = None) -> dict[str, Any]:
     """Build the snapshot and store it. Returns a small report (also audited)."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
+    try:
+        close_cut_off_runs()
+    except Exception:  # noqa: BLE001 - housekeeping must never stop a refresh
+        pass
     with compute_run(KIND) as run:
         run.set_input({"now": now.isoformat(timespec="seconds")})
 
@@ -364,6 +502,7 @@ def run_refresh(now: datetime | None = None) -> dict[str, Any]:
                 "no grid operator's area file could be read; the stored snapshot is unchanged"
             )
 
+        snap.coverage.notes.extend(stale_file_notes(cache.status))
         raw = encode(snap)
         fresh_stock = seen.get("stock") if cache.status.get("meti_lng_stock") == "fetched" else None
         with connect() as conn:

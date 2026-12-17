@@ -196,3 +196,17 @@ def test_sole_owner_share_suffix_is_dropped_and_joint_shares_are_kept() -> None:
     assert clean_owner(None) is None
     assert clean_owner("nan") is None
     assert clean_owner(" [100%]") is None
+
+
+def test_a_site_that_is_down_is_not_asked_for_last_months_file() -> None:
+    asked: list[str] = []
+
+    def down(url: str, encoding: str) -> str:
+        asked.append(url)
+        raise httpx.ReadTimeout("The read operation timed out")
+
+    now = datetime(2026, 12, 2, 3, 0, tzinfo=UTC)  # early in the month: last month would be read
+    series = read_area("KY", now, fetch=down, fetch_past=down)
+    assert series.slots == []
+    assert len(asked) == 1 and "202612" in asked[0]
+    assert "ReadTimeout" in series.errors[0]

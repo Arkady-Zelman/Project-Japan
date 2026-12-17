@@ -36,7 +36,7 @@ from pydantic import BaseModel, ConfigDict
 
 from ingest import _area_supply
 
-from .areas import JST
+from .areas import JST, USER_AGENT
 
 # FormatSpec column name → contract fuel name.
 FUEL_COLUMNS: dict[str, str] = {
@@ -137,9 +137,18 @@ def parse_area_text(area: str, text: str, *, source: str) -> list[Slot]:
 TextFetcher = Callable[[str, str], str]
 
 
+# One attempt with short waits. The nightly ingest's reader
+# (`ingest._area_supply._fetch_text`) waits 120 s and tries five times, which
+# suits a batch job; here it turned one stalled site (Kyushu, 2026-12-17) into a
+# run that outlived the worker's 15-minute limit, every half hour.
+LIVE_TIMEOUT = httpx.Timeout(8.0, read=20.0)
+
+
 def fetch_text(url: str, encoding: str) -> str:
-    """The default reader: one grid operator's file as text (retries on transient errors)."""
-    return _area_supply._fetch_text(url, encoding)
+    """The default reader: one grid operator's file as text. Fails fast."""
+    r = httpx.get(url, timeout=LIVE_TIMEOUT, headers={"User-Agent": USER_AGENT})
+    r.raise_for_status()
+    return r.content.decode(encoding, errors="replace")
 
 
 def _fetch_or_none(fetch: TextFetcher, url: str, encoding: str) -> str | None:
@@ -200,9 +209,14 @@ def read_area(area: str, now: datetime, fetch: TextFetcher | None = None,
 
     now_utc = now.astimezone(UTC)
     slots = month_slots(today.year, today.month, fetch)
+    # Nothing read and an error recorded: the site did not answer. Last month's
+    # file comes from the same site and would not be the latest figures anyway.
+    site_down = not slots and bool(errors)
     month_start = datetime(today.year, today.month, 1, tzinfo=JST)
     newest = max((s.slot_start for s in slots if s.slot_start <= now_utc), default=None)
-    if newest is None or newest - timedelta(days=FILL_WINDOW_DAYS) < month_start:
+    if not site_down and (
+        newest is None or newest - timedelta(days=FILL_WINDOW_DAYS) < month_start
+    ):
         prev = today.replace(day=1) - timedelta(days=1)
         slots = month_slots(prev.year, prev.month, fetch_past) + slots
     dedup = {s.slot_start: s for s in slots}

@@ -142,7 +142,7 @@ def _post_csv(page: str, fields: dict[str, str], *, search_first: bool) -> bytes
     with httpx.Client(
         verify=_ssl_context(),
         headers={"User-Agent": USER_AGENT},
-        timeout=httpx.Timeout(30.0, read=180.0),
+        timeout=httpx.Timeout(10.0, read=60.0),  # the CSV normally arrives in 5 to 30 s
         follow_redirects=True,
     ) as client:
         r = client.get(url)
