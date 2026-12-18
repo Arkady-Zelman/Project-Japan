@@ -9,7 +9,9 @@ drops 蓄電池 sign, 連系線, 火力(その他) and その他, all of which t
 
 Quirks handled here (found 2026-12-17):
 - Tohoku's monthly file is 404; its daily `realtime_jukyu_YYYYMMDD_02.csv`
-  files are current, so TH is read day by day (`daily_url_pattern`).
+  files are current, so TH is read day by day (`daily_url_pattern`), all of
+  those days at once. One-after-another would outlast the shared area budget
+  and the area would be published with no slots.
 - Kyushu labels each half-hour by its END (first row 0:30, dates YYYYMMDD);
   slot_start = label - 30 min. Other operators label the start (first row 0:00).
 - Hokkaido lags about three days; whatever its latest usable slot is, it is
@@ -27,7 +29,9 @@ Quirks handled here (found 2026-12-17):
 from __future__ import annotations
 
 import io
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 
 import httpx
@@ -144,6 +148,11 @@ TextFetcher = Callable[[str, str], str]
 LIVE_TIMEOUT = httpx.Timeout(8.0, read=20.0)
 
 
+def one_request_s() -> float:
+    """Longest one `fetch_text` waits: the connection, then a body that never arrives."""
+    return float(LIVE_TIMEOUT.connect or 0) + float(LIVE_TIMEOUT.read or 0)
+
+
 def fetch_text(url: str, encoding: str) -> str:
     """The default reader: one grid operator's file as text. Fails fast."""
     r = httpx.get(url, timeout=LIVE_TIMEOUT, headers={"User-Agent": USER_AGENT})
@@ -161,14 +170,21 @@ def _fetch_or_none(fetch: TextFetcher, url: str, encoding: str) -> str | None:
 
 
 def read_area(area: str, now: datetime, fetch: TextFetcher | None = None,
-              fetch_past: TextFetcher | None = None) -> AreaSeries:
+              fetch_past: TextFetcher | None = None,
+              deadline: float | None = None) -> AreaSeries:
     """Usable slots of the trailing FILL_WINDOW_DAYS before the latest slot.
 
     Reads the current month's file, and the previous month's as well when the
     current one has no usable slot yet or does not reach back that far (the
     first two weeks of every month). `fetch_past` reads the files of past
     months, which change rarely; a caller may pass a cached reader. Errors
-    are collected, not raised."""
+    are collected, not raised.
+
+    `deadline` is a `time.monotonic` instant. A request that cannot finish
+    before it is not started; slots already read are kept. Callers that would
+    otherwise abandon the read use this so a half-finished area is not
+    published as having no data.
+    """
     fetch = fetch or fetch_text
     fetch_past = fetch_past or fetch
     src = _area_supply.AREA_SOURCES.get(area)
@@ -180,8 +196,13 @@ def read_area(area: str, now: datetime, fetch: TextFetcher | None = None,
     urls: list[str] = []
     errors: list[str] = []
 
+    def out_of_time() -> bool:
+        return deadline is not None and time.monotonic() + one_request_s() > deadline
+
     def month_slots(y: int, m: int, read: TextFetcher) -> list[Slot]:
         slots: list[Slot] = []
+        if out_of_time():
+            return slots
         if src.monthly_url_pattern:
             url = src.monthly_url_pattern.format(yyyy=y, mm=m)
             try:
@@ -191,20 +212,46 @@ def read_area(area: str, now: datetime, fetch: TextFetcher | None = None,
                     slots = parse_area_text(area, text, source=url)
             except Exception as e:  # noqa: BLE001 - recorded, area degrades to null
                 errors.append(f"{area} {url}: {e!r}")
-        if not slots and src.daily_url_pattern:
+        pattern = src.daily_url_pattern
+        if not slots and pattern:
+            if out_of_time():
+                errors.append(
+                    f"{area}: daily files left unread; not enough time before the area budget"
+                )
+                return slots
             first = date(y, m, 1)
             last = min(today, (first + timedelta(days=32)).replace(day=1) - timedelta(days=1))
+            days: list[date] = []
             day = max(first, since)
             while day <= last:
-                url = src.daily_url_pattern.format(yyyy=day.year, mm=day.month, dd=day.day)
-                try:
-                    text = _fetch_or_none(read, url, src.encoding)
-                    if text is not None:
-                        urls.append(url)
-                        slots.extend(parse_area_text(area, text, source=url))
-                except Exception as e:  # noqa: BLE001
-                    errors.append(f"{area} {url}: {e!r}")
+                days.append(day)
                 day += timedelta(days=1)
+            if not days:
+                return slots
+
+            def one(d: date) -> tuple[str, str | None, str | None]:
+                url = pattern.format(yyyy=d.year, mm=d.month, dd=d.day)
+                try:
+                    return url, _fetch_or_none(read, url, src.encoding), None
+                except Exception as e:  # noqa: BLE001
+                    return url, None, repr(e)
+
+            # One wave. Tohoku has no month file, so this loop is its steady
+            # path (~16 days). In series, one stalled site costs that many
+            # timeouts and the shared budget publishes the area with no slots,
+            # dropping copies that were already in hand.
+            with ThreadPoolExecutor(max_workers=len(days), thread_name_prefix="day") as pool:
+                for url, text, err in pool.map(one, days):
+                    if err is not None:
+                        errors.append(f"{area} {url}: {err}")
+                        continue
+                    if text is None:
+                        continue
+                    urls.append(url)
+                    try:
+                        slots.extend(parse_area_text(area, text, source=url))
+                    except Exception as e:  # noqa: BLE001
+                        errors.append(f"{area} {url}: {e!r}")
         return slots
 
     now_utc = now.astimezone(UTC)

@@ -247,7 +247,7 @@ def test_areas_are_read_together_and_a_stalled_one_costs_only_itself(monkeypatch
 
     release = threading.Event()
 
-    def read_area(area, now, fetch=None, fetch_past=None):  # noqa: ANN001, ANN202
+    def read_area(area, now, fetch=None, fetch_past=None, deadline=None):  # noqa: ANN001, ANN202
         if area == "KY":
             release.wait(timeout=10)  # a site that does not answer
         return AreaSeries(area=area, slots=[], urls=[f"read:{area}"], errors=[])
@@ -273,7 +273,8 @@ def test_the_live_reader_makes_one_attempt_with_short_waits() -> None:
     connect, read = area_live.LIVE_TIMEOUT.connect, area_live.LIVE_TIMEOUT.read
     assert connect is not None and read is not None
     assert connect <= 10 and read <= 30
-    # Two files (this month and last) must fit inside the budget for all areas.
+    # Two rounds must fit: this month's file, then (for Tohoku) one wave of day
+    # files. A stall that waited once per day would not fit.
     from assetmap.publish import AREA_READ_BUDGET_S
 
     assert 2 * (connect + read) < AREA_READ_BUDGET_S
@@ -311,6 +312,63 @@ def test_a_first_read_gets_the_longer_deadline(monkeypatch) -> None:
     _cache(None).get(KEY, lambda: b"x")
     _cache(timedelta(hours=5)).get(KEY, lambda: b"x")
     assert waits == [240.0, 90.0]
+
+
+def test_a_stalled_tohoku_keeps_cached_days_inside_the_area_budget(monkeypatch) -> None:
+    """Tohoku's month file is unpublished, so the steady path is one file per day.
+
+    A site that accepts the connection and sends nothing used to be waited out
+    once per day. That outlasts the shared area budget, the read is abandoned,
+    and the snapshot replaces Tohoku's last figures with no slots. The days are
+    read together, so the same stall still returns every cached copy.
+    """
+    import time
+
+    import httpx
+
+    from assetmap.areas import JST
+    from ingest._area_supply import AREA_SOURCES
+
+    budget = 1.2
+    monkeypatch.setattr("assetmap.publish.AREA_READ_BUDGET_S", budget)
+    monkeypatch.setattr("assetmap.publish.AREA_ORDER", ("TH",))
+    # The production bound is connect + read (~28 s). Scale it to the test budget
+    # so the "don't start a round that cannot finish" check still lets the wave run.
+    monkeypatch.setattr(area_live, "one_request_s", lambda: 0.3)
+
+    src = AREA_SOURCES["TH"]
+    assert src.daily_url_pattern is not None
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+    today = now.astimezone(JST).date()
+    day = today - timedelta(days=area_live.FILL_WINDOW_DAYS + 1)
+    entries: dict[str, CacheEntry] = {}
+    while day <= today:
+        url = src.daily_url_pattern.format(yyyy=day.year, mm=day.month, dd=day.day)
+        head = "DATE,TIME," + ",".join(f"c{i}" for i in range(18))
+        cells = ["12000", "1000", "1000", "1000", "10", "100", "100", "0", "100", "500", "0",
+                 "20", "0", "-10", "-1", "100", "10", "12000"]
+        line = f"{day.year}/{day.month}/{day.day},12:00," + ",".join(cells)
+        entries[NOW_FILE_PREFIX + url] = CacheEntry(
+            fetched_at=now - timedelta(minutes=30),
+            raw=("unit\n" + head + "\n" + line + "\n").encode(),
+        )
+        day += timedelta(days=1)
+
+    def stalled(url: str, encoding: str) -> str:
+        time.sleep(0.25)
+        raise httpx.ReadTimeout("stalled")
+
+    monkeypatch.setattr(area_live, "fetch_text", stalled)
+    fetchers = make_fetchers(SourceCache(now=now, entries=entries), [], {})
+    started = time.monotonic()
+    series = fetchers.area("TH", now)
+    elapsed = time.monotonic() - started
+    assert series.latest is not None and series.latest.demand_mw == 12000
+    assert len(series.slots) >= 10  # the cached days, not an empty stand-in
+    # One wait for the missing month file plus one wait for the days. In series
+    # this is (1 + days) * 0.25 s, which is several times the budget.
+    assert elapsed < budget
+    assert elapsed < 1.0
 
 
 def test_a_file_the_operator_has_not_published_yet_is_not_counted_as_a_failure() -> None:

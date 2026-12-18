@@ -80,8 +80,14 @@ NOW_FILE_PREFIX = "area_now:"
 NOW_FILE_TTL = timedelta(0)
 
 # All areas are read at once and together get this long. One site that does not
-# answer costs its own area, not the run.
+# answer costs its own area, not the run. Tohoku's days are one wave inside
+# this, so a stall is two waits (the missing month file, then the days), not
+# one wait per day.
 AREA_READ_BUDGET_S = 75.0
+# read_area stops starting requests this long before the budget ends, so a
+# request already in flight returns slots instead of the caller giving up and
+# publishing the area empty.
+_AREA_DEADLINE_GUARD_S = 5.0
 
 # Longest wait for one source read, whatever the reader's own timeouts and
 # retries add up to. With an older copy to fall back on the wait is short; the
@@ -155,6 +161,9 @@ class SourceCache:
     entries: dict[str, CacheEntry]
     fresh: dict[str, bytes] = field(default_factory=dict)
     status: dict[str, str] = field(default_factory=dict)
+    # Day files of one area are fetched together, so status/fresh are written
+    # from several threads. The network read stays outside the lock.
+    _write: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def get(
         self,
@@ -166,7 +175,8 @@ class SourceCache:
         if have is not None and usable is not None and not usable(have.raw):
             have = None  # written by a different code version: treat as absent
         if have is not None and self.now - have.fetched_at < ttl_for(key):
-            self.status[key] = "cached"
+            with self._write:
+                self.status[key] = "cached"
             return have.raw
         deadline = READ_DEADLINE_WITH_COPY_S if have is not None else READ_DEADLINE_FIRST_S
         try:
@@ -175,17 +185,21 @@ class SourceCache:
             why = type(e).__name__
             if isinstance(e, httpx.HTTPStatusError):
                 why = f"HTTP {e.response.status_code}"
+            with self._write:
+                if have is None:
+                    self.status[key] = f"failed: {why}, and there is no older copy"
+                else:
+                    self.status[key] = (
+                        f"stale: re-read failed ({why}); using the copy fetched "
+                        f"{have.fetched_at.astimezone(UTC).isoformat(timespec='minutes')}"
+                    )
             if have is None:
-                self.status[key] = f"failed: {why}, and there is no older copy"
                 raise
-            self.status[key] = (
-                f"stale: re-read failed ({why}); using the copy fetched "
-                f"{have.fetched_at.astimezone(UTC).isoformat(timespec='minutes')}"
-            )
             return have.raw
-        if not (key.startswith(NOW_FILE_PREFIX) and have is not None and raw == have.raw):
-            self.fresh[key] = raw  # an unchanged current file is not written again
-        self.status[key] = "fetched"
+        with self._write:
+            if not (key.startswith(NOW_FILE_PREFIX) and have is not None and raw == have.raw):
+                self.fresh[key] = raw  # an unchanged current file is not written again
+            self.status[key] = "fetched"
         return raw
 
     def model(self, key: str, cls: type[M], build: Callable[[], M]) -> M:
@@ -268,9 +282,13 @@ def make_fetchers(
     def area(code: str, now: datetime) -> AreaSeries:
         if not reads:
             started.append(time.monotonic())
+            guard = min(_AREA_DEADLINE_GUARD_S, AREA_READ_BUDGET_S / 4)
+            deadline = started[0] + AREA_READ_BUDGET_S - guard
             pool = ThreadPoolExecutor(max_workers=len(AREA_ORDER), thread_name_prefix="area")
             for c in AREA_ORDER:
-                reads[c] = pool.submit(area_live.read_area, c, now, current_file, past_file)
+                reads[c] = pool.submit(
+                    area_live.read_area, c, now, current_file, past_file, deadline,
+                )
             pool.shutdown(wait=False)
         left = AREA_READ_BUDGET_S - (time.monotonic() - started[0])
         try:

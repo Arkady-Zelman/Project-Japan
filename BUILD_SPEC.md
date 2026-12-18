@@ -1488,7 +1488,7 @@ Attribution for all of them is listed in the map's "Sources" panel. Rows that th
 **Time limits (amended 2026-12-17 after an outage).** A refresh must end well inside the worker's 15-minute function limit whatever an upstream site does:
 
 - Every source read has a wall-clock deadline: 90 s when an older copy exists, 240 s for the very first read. A reader still waiting after that is abandoned and the older copy is used.
-- The grid operators' files are read with one attempt and short waits (8 s to connect, 20 s between bytes), all areas at once, within a shared budget of 75 s. The nightly ingest's reader (120 s, five attempts) is not used here.
+- The grid operators' files are read with one attempt and short waits (8 s to connect, 20 s between bytes), all areas at once, within a shared budget of 75 s. The nightly ingest's reader (120 s, five attempts) is not used here. Tohoku has no month file, so its day files are read together: a stall is one wait for the whole wave, and the area still falls back to the last copy inside the budget. Read one after another, that stall would outlast the budget and the next snapshot would publish Tohoku with no slots.
 - Each current area file is kept in `asset_map_source_cache` (key `area_now:<url>`). It is re-read on every run; when its site does not answer, the area keeps the figures of the last copy, shown with their own time, and the document's coverage notes name the site. An unchanged file is not written again.
 - A site that does not answer is not asked for last month's file as well.
 - A `running` audit row of this job older than 20 minutes belongs to a run the platform cut off; the next run closes it as failed.
