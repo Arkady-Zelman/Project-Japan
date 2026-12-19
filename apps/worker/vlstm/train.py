@@ -242,13 +242,13 @@ def train(
             TensorDataset(X_tr, ix_tr, y_tr),
             batch_size=batch_size, shuffle=True, num_workers=0,
         )
-        val_loader = (
-            DataLoader(
+        # The three validation tensors are present or absent together.
+        val_loader = None
+        if X_va is not None and ix_va is not None and y_va is not None:
+            val_loader = DataLoader(
                 TensorDataset(X_va, ix_va, y_va),
                 batch_size=batch_size, shuffle=False, num_workers=0,
             )
-            if X_va is not None else None
-        )
 
         # ---------- 2. Train ------------------------------------------
         model = JEPXForecaster(

@@ -16,11 +16,12 @@ export function AppHeader({
 
   return (
     <header className="sticky top-0 z-30 border-b border-white/[0.06] bg-[linear-gradient(180deg,rgba(15,15,18,0.78),rgba(15,15,18,0.62))] backdrop-blur-[18px] backdrop-saturate-[1.2] shadow-[0_1px_0_rgba(255,255,255,0.04)]">
-      <div className="mx-auto flex h-[60px] w-full max-w-[1600px] items-center justify-between gap-3 px-7">
-        <nav className="flex items-center gap-6 text-sm">
+      <div className="mx-auto flex h-[60px] w-full max-w-[1600px] items-center justify-between gap-3 px-3 sm:px-7">
+        {/* On a phone the links scroll sideways inside the bar instead of widening the page. */}
+        <nav className="flex min-w-0 items-center gap-3 overflow-x-auto whitespace-nowrap text-sm [scrollbar-width:none] sm:gap-6 [&::-webkit-scrollbar]:hidden">
           <Link
             href="/dashboard"
-            className="inline-flex items-center gap-2.5 font-semibold tracking-tight"
+            className="inline-flex shrink-0 items-center gap-2.5 font-semibold tracking-tight"
           >
             <span
               aria-hidden
@@ -28,9 +29,10 @@ export function AppHeader({
             />
             {t("app.brand")}
           </Link>
+          {/* Same destination as the brand link, so it is dropped on a phone. */}
           <Link
             href="/dashboard"
-            className="text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100"
+            className="hidden text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100 sm:inline"
           >
             {t("nav.dashboard")}
           </Link>
@@ -47,7 +49,7 @@ export function AppHeader({
             {t("nav.lab")}
           </Link>
         </nav>
-        <div className="flex items-center gap-3 text-sm">
+        <div className="flex shrink-0 items-center gap-2 text-sm sm:gap-3">
           <LanguageSwitcher />
           {signedIn ? (
             <>

@@ -32,7 +32,7 @@ export function TabBar<T extends string = string>({
       <div
         role="tablist"
         aria-orientation="horizontal"
-        className="flex w-full items-center gap-1 border-b border-foreground/10"
+        className="flex w-full items-center gap-1 overflow-x-auto border-b border-foreground/10"
       >
         {items.map((item) => {
           const active = item.value === value;
@@ -44,7 +44,7 @@ export function TabBar<T extends string = string>({
               aria-selected={active}
               onClick={() => onValueChange(item.value)}
               className={cn(
-                "relative -mb-px border-b-2 px-3 py-2 text-sm font-medium transition",
+                "relative -mb-px shrink-0 whitespace-nowrap border-b-2 px-3 py-2 text-sm font-medium transition",
                 active
                   ? "border-white/85 text-foreground"
                   : "border-transparent text-muted-foreground hover:text-foreground",

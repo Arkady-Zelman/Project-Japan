@@ -34,6 +34,8 @@ export type AssetSpec = {
   power_mw: number;
   energy_mwh: number;
   round_trip_eff: number;
+  /** State-of-charge limits as fractions of energy_mwh (0.10 = 10%), as stored
+   *  in assets.soc_min_pct / soc_max_pct despite the _pct name. */
   soc_min_pct: number;
   soc_max_pct: number;
   soc_initial_pct?: number;
@@ -122,6 +124,16 @@ export function runBoS(
   const tau_h = options.corr_decay_hours ?? 24;
   const max_csos = options.max_csos ?? 80;
 
+  // A percentage passed where a fraction is expected would give the battery
+  // many times its real capacity without any visible error.
+  if (
+    !(asset.soc_min_pct >= 0 && asset.soc_max_pct <= 1 && asset.soc_max_pct > asset.soc_min_pct)
+  ) {
+    throw new RangeError(
+      `state-of-charge limits must be fractions with 0 <= min < max <= 1 (got ${asset.soc_min_pct}, ${asset.soc_max_pct})`,
+    );
+  }
+
   const N = forward.length;
   const eta_one_way = Math.sqrt(asset.round_trip_eff);
   const eta_round_trip = asset.round_trip_eff;
@@ -154,13 +166,15 @@ export function runBoS(
     for (let j = i + 1; j < N; j++) {
       const fj = forward[j]!.price;
       const sj = Math.max(forward[j]!.vol, 0);
-      // Per-kWh spread: deliver eta·F_j at discharge after paying F_i to charge.
-      const spread = eta_one_way * fj - fi;
+      // Spread per kWh charged: pay F_i, then deliver eta_round_trip kWh at F_j
+      // (one-way loss going in, one-way loss coming out). The volumes below use
+      // the same convention, so basket value equals the schedule's cash flow.
+      const spread = eta_round_trip * fj - fi;
       // Per-kWh spread vol (Bachelier).
       const dh = (j - i) * dt;
       const rho = Math.exp(-dh / tau_h);
-      const var_spread =
-        si * si + (sj * eta_one_way) * (sj * eta_one_way) - 2 * rho * si * (sj * eta_one_way);
+      const sj_delivered = sj * eta_round_trip;
+      const var_spread = si * si + sj_delivered * sj_delivered - 2 * rho * si * sj_delivered;
       const spread_vol = Math.sqrt(Math.max(var_spread, 0));
       // Bachelier valuation, K = 0, T = dh / 8760 (year fraction).
       const T_year = dh / 8760;

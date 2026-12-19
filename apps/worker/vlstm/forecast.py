@@ -29,7 +29,7 @@ import torch
 from common.audit import compute_run
 from common.db import connect
 
-from .data import AREA_INDEX, SLOT_MIN, build_inference_window
+from .data import AREA_INDEX, SLOT_MIN, FeatureWindow, build_inference_window
 from .model import JEPXForecaster
 from .models import HORIZON_SLOTS, AreaCode
 
@@ -167,7 +167,7 @@ def run_inference(
         model_id, model = active
 
         # Build inference window per area. Skip areas with insufficient data.
-        windows: dict[AreaCode, object] = {}
+        windows: dict[AreaCode, FeatureWindow] = {}
         for code in area_codes:
             try:
                 windows[code] = build_inference_window(code, origin)

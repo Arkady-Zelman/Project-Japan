@@ -26,7 +26,7 @@ from lsm.models import AssetSpec
 
 from .models import BacktestResult, StrategyName
 from .slippage import linear_bid_ask
-from .strategies import HOURS_PER_SLOT, KWH_PER_MWH, get_strategy
+from .strategies import HOURS_PER_SLOT, KWH_PER_MWH, Strategy, get_strategy
 
 logger = logging.getLogger("backtest.runner")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -227,7 +227,7 @@ def run_backtest(
         strategy_name: StrategyName = row["strategy"]   # type: ignore[assignment]
         if strategy_name == "naive_spread":
             from .strategies import NaiveSpreadStrategy
-            strategy = NaiveSpreadStrategy(naive_buy, naive_sell)
+            strategy: Strategy = NaiveSpreadStrategy(naive_buy, naive_sell)
         else:
             strategy = get_strategy(strategy_name)
         if strategy_name == "lsm_vlstm":

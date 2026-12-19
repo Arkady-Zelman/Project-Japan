@@ -10,6 +10,10 @@ Functions in this file:
                                  ingest source for [yesterday, today).
   ingest_holidays_annual      — Jan 1 00:05 JST. Refreshes the holiday window.
   ingest_backfill             — on-demand. Iterates source × monthly chunks.
+  live_tick                   — every 30 min. Strategy-tracker tick (BUILD_SPEC §17):
+                                 decide before the 10:00 JST gate, settle ended days.
+                                 Then the asset-map refresh (BUILD_SPEC §18).
+  tracker_preview             — on-demand, read-only. What the tracker would decide now.
 
 Modal Secrets:
   - jepx-supabase   — SUPABASE_DB_URL, SUPABASE_AGENT_READONLY_DB_URL,
@@ -36,40 +40,53 @@ app = modal.App("jepx-storage")
 # §11 line 1087. Worker source mounted at /root via add_local_python_source.
 base_image = (
     modal.Image.debian_slim(python_version="3.12")
+    # Exact pins (2026-12-17). The versions are the ones in apps/worker/.venv,
+    # where the whole test suite passes. They used to float (">="), so adding a
+    # package rebuilt the image with every library at its newest release, and
+    # sentry-sdk 3.x then refused `send_default_pii` at start-up of every job.
+    # Raise a pin only together with a local `pip install` and a test run.
     .pip_install(
-        "modal>=0.64",
-        "pydantic>=2.7",
-        "python-dotenv>=1.0",
-        "psycopg[binary]>=3.2.13",
-        "holidays>=0.50",
-        "pyyaml>=6.0",
-        "httpx>=0.27",
-        "tenacity>=8.4",
-        "pandas>=2.2",
-        "sentry-sdk>=2.0",
-        "numpy>=1.26",
-        "statsmodels>=0.14",
+        "modal==1.4.2",
+        "pydantic==2.13.3",
+        "python-dotenv==1.2.2",
+        "psycopg[binary]==3.3.3",
+        "holidays==0.95",
+        "pyyaml==6.0.3",
+        "httpx==0.28.1",
+        "tenacity==9.1.4",
+        "pandas==3.0.2",
+        # common/sentry.py is written for the 2.x options.
+        "sentry-sdk==2.58.0",
+        "numpy==2.4.4",
+        "statsmodels==0.14.6",
+        # Strategy tracker (BUILD_SPEC §17): scipy.optimize.linprog (HiGHS) solves
+        # the daily dispatch LP.
+        "scipy==1.17.1",
+        # Asset map (BUILD_SPEC §18): text of METI's weekly LNG stock PDF.
+        "pypdf==7.4.0",
         # M6 — VLSTM forecaster (training on GPU L4, inference on CPU).
         # torch + lightning + pyarrow (training-tensor parquet export).
-        "torch>=2.3,<2.6",
-        "pytorch-lightning>=2.1",
-        "pyarrow>=14",
+        "torch==2.5.1",
+        "pytorch-lightning==2.6.1",
+        "pyarrow==24.0.0",
         # M7 — LSM storage valuation. Numba JIT with parallel=True is
         # mandatory; without it the engine is unusably slow. FastAPI is
         # required for @modal.fastapi_endpoint (the lsm-value HTTP route).
-        "numba>=0.59",
-        "fastapi[standard]>=0.115",
+        "numba==0.65.1",
+        "fastapi[standard]==0.136.1",
         # M9 — AI Analyst. OpenAI SDK + sqlglot for SELECT-only SQL guard +
         # scikit-learn for fit_quick_model + sse-starlette for streaming
         # responses out of the agent ASGI app.
-        "openai>=1.50",
-        "sqlglot>=23",
-        "scikit-learn>=1.5",
-        "sse-starlette>=2.1",
+        "openai==2.36.0",
+        "sqlglot==30.6.0",
+        "scikit-learn==1.8.0",
+        "sse-starlette==3.4.2",
     )
     .add_local_python_source(
         "common", "ingest", "seed", "stack", "regime", "vlstm", "lsm",
         "backtest", "demo",
+        # Strategy tracker and asset map (BUILD_SPEC §17 and §18, amendments 2026-12-17).
+        "tracker", "assetmap",
         # M9 agent shelved 2026-05-10 — see SESSION_LOG_2026-05-10-M9.md.
         # The Python sources (apps/worker/agent/*.py) are intact on disk.
         # To resume: re-add "agent" to this list and uncomment agent_app
@@ -226,11 +243,13 @@ def prune_old_data() -> dict:
     even when disk is near-full. VACUUM at the end reclaims pages.
     """
     from datetime import UTC, datetime, timedelta
+
     from common.db import connect
 
     now = datetime.now(tz=UTC)
     # Time-windowed DELETE on the actuals tables (no FK cascade hazard).
-    # Order: children before parents where FKs exist.
+    # Order: children before parents where FKs exist —
+    # stack_clearing_prices.stack_curve_id references stack_curves(id).
     time_pruned = [
         # (table, days, filter_column)
         ("regime_states", 30, "slot_start"),
@@ -238,6 +257,8 @@ def prune_old_data() -> dict:
         ("demand_actuals", 90, "slot_start"),
         ("jepx_spot_prices", 90, "slot_start"),
         ("weather_obs", 14, "ts"),
+        ("stack_clearing_prices", 90, "slot_start"),
+        ("stack_curves", 90, "slot_start"),
     ]
 
     out: dict = {"deleted": {}, "truncated": []}
@@ -272,24 +293,11 @@ def prune_old_data() -> dict:
             out["deleted"][table] = {"rows": total, "cutoff": cutoff.isoformat()}
             print(f"  {table}: deleted {total} rows older than {cutoff.date()}")
 
-        # The stack pair is huge (943 MB curves + 79 MB clearing) and FK-
-        # linked. Per-row DELETE triggers an FK check on every curve row.
-        # TRUNCATE … CASCADE atomically clears both at once with no FK
-        # validation per row — far faster on this scale, at the cost of
-        # losing historical stack curves. Tomorrow's stack_run_daily
-        # repopulates the current slot; older slots are rarely viewed.
-        cur.execute("truncate table stack_curves, stack_clearing_prices restart identity cascade")
-        conn.commit()
-        out["truncated"] = ["stack_curves", "stack_clearing_prices"]
-        print("  stack_curves + stack_clearing_prices: TRUNCATED")
-
     # VACUUM (separate autocommit connection — VACUUM can't run in a tx).
     with connect() as conn2:
         conn2.autocommit = True
         with conn2.cursor() as cur2:
-            all_tables = [t for t, _, _ in time_pruned] + [
-                "stack_curves", "stack_clearing_prices",
-            ]
+            all_tables = [t for t, _, _ in time_pruned]
             for table in all_tables:
                 try:
                     cur2.execute(f"vacuum {table}")
@@ -401,11 +409,23 @@ def ingest_daily() -> dict[str, dict]:
     today = datetime.now(tz=UTC).date()
     yesterday = today - timedelta(days=1)
 
+    # JEPX publishes delivery day D+1 at about 10:05 JST on day D, and a JST
+    # delivery day straddles two UTC dates, so [yesterday, today) always left
+    # the newest published prices to a later run (about 40 h behind; see
+    # docs/reviews/2026-12-17-efficiency-review.md, C1). The price upsert is
+    # idempotent, so re-read a four-day UTC window that reaches past the
+    # newest published slot. The strategy tracker needs today's JST prices at
+    # 08:30 JST.
+    windows: dict[str, tuple[date, date]] = {
+        "ingest_jepx_prices": (today - timedelta(days=2), today + timedelta(days=2)),
+    }
+
     results: dict[str, dict] = {}
     for source_name, ingest_fn in _DAILY_SOURCES.items():
         tag_source(source_name)
         try:
-            r = ingest_fn(yesterday, today)
+            start, end = windows.get(source_name, (yesterday, today))
+            r = ingest_fn(start, end)
             results[source_name] = r.model_dump(mode="json", exclude={"errors"})
         except Exception as e:
             # Don't abort the whole fan-out on a single source failure.
@@ -413,6 +433,83 @@ def ingest_daily() -> dict[str, dict]:
             # `with compute_run(...)`, plus Sentry catches the exception.
             results[source_name] = {"error": repr(e)}
     return results
+
+
+# ---------------------------------------------------------------------------
+# Live tick — every 30 minutes (BUILD_SPEC §17, amendment 2026-12-17).
+#
+# This is the fifth and last cron the free Modal tier allows (ingest_daily,
+# stack_run_daily, forecast_vlstm_morning, models_weekly, live_tick), so
+# anything else that needs a sub-daily cadence hangs off this function.
+#
+# The strategy tracker needs it at 08:30, 09:00 and 09:30 JST (three chances to
+# decide tomorrow's schedule before the 10:00 JST gate) and once after
+# midnight JST (to settle the day that just ended). Every tick is idempotent,
+# so running it all day costs a few seconds per run and keeps a heartbeat in
+# compute_runs (kind `strategy_tracker_tick`).
+#
+# The asset map (BUILD_SPEC §18) is rebuilt on every tick: the grid operators
+# publish area output every 30 to 60 minutes. A refresh takes about 20 seconds
+# (kind `asset_map_refresh`); slow-changing sources are cached in Postgres.
+# ---------------------------------------------------------------------------
+
+_LIVE_TICK_CRON = modal.Cron("*/30 * * * *")
+
+
+@app.function(image=base_image, cpu=1.0, timeout=900, schedule=_LIVE_TICK_CRON, secrets=_secrets)
+def live_tick() -> dict[str, dict]:
+    """Run the sub-daily jobs. Each part is isolated: one failing is reported
+    (compute_runs + Sentry) and does not stop the others."""
+    import sentry_sdk
+
+    from common.sentry import init_sentry
+
+    init_sentry()
+    out: dict[str, dict] = {}
+
+    try:
+        from tracker.tick import run_tick
+
+        report = run_tick()
+        out["strategy_tracker"] = {
+            "target_delivery_date": report.get("target_delivery_date"),
+            "books_created": report.get("books_created", 0),
+            "decided": sorted(
+                slug
+                for slug, b in report["books"].items()
+                if b.get("decision", {}).get("status") == "decided"
+            ),
+            "settled": sum(len(b.get("settled", [])) for b in report["books"].values()),
+            "marked_missed": sum(len(b.get("marked_missed", [])) for b in report["books"].values()),
+            "awaiting_prices": sorted(
+                {d for b in report["books"].values() for d in b.get("awaiting_prices", [])}
+            ),
+        }
+    except Exception as e:  # audited as `failed` by run_tick's compute_run
+        sentry_sdk.capture_exception(e)
+        out["strategy_tracker"] = {"error": repr(e)}
+
+    try:
+        from assetmap.publish import run_refresh
+
+        report = run_refresh()
+        keep = ("generated_at", "assets", "areas_with_data", "stored", "sources")
+        out["asset_map"] = {k: report.get(k) for k in keep}
+    except Exception as e:  # audited as `failed` by run_refresh's compute_run
+        sentry_sdk.capture_exception(e)
+        out["asset_map"] = {"error": repr(e)}
+
+    return out
+
+
+@app.function(image=base_image, cpu=1.0, timeout=300, secrets=_secrets)
+def tracker_preview() -> dict:
+    """Read-only: the schedule the tracker would fix for the next open delivery
+    day if it decided right now. Writes nothing. Run with
+    `modal run modal_app.py::tracker_preview`."""
+    from tracker.tick import run_tick
+
+    return run_tick(dry_run=True, force_preview=True)
 
 
 # ---------------------------------------------------------------------------
@@ -499,7 +596,13 @@ _STACK_DAILY_CRON = modal.Cron("30 21 * * *")
 
 @app.function(image=base_image, cpu=2.0, timeout=900, schedule=_STACK_DAILY_CRON, secrets=_secrets)
 def stack_run_daily() -> dict:
-    """Build merit-order curves for yesterday across every area.
+    """Build merit-order curves across every area for a trailing window.
+
+    Window is [today-5, today) — wider than one day because the demand
+    ingest lags the calendar by 1-2 days; a single-yesterday window often
+    hits zero demand rows and writes nothing. build_window only iterates
+    slots that have demand actuals, and _upsert_batch skips slots whose
+    inputs_hash already matches, so unchanged days are cheap cache hits.
 
     Also fires the public-demo refresh (`demo_daily`) so the /workbench and
     /lab pages always show last-24h results without needing a real user
@@ -511,8 +614,8 @@ def stack_run_daily() -> dict:
 
     init_sentry()
     today = datetime.now(tz=UTC).date()
-    yesterday = today - timedelta(days=1)
-    out = build_window(yesterday, today)
+    window_start = today - timedelta(days=5)
+    out = build_window(window_start, today)
 
     try:
         demo_daily.spawn()
@@ -528,10 +631,11 @@ def stack_run_daily() -> dict:
     except Exception as e:  # noqa: BLE001
         out["regime_infer_spawned"] = f"error: {e}"
 
-    # Nightly retention sweep. Trims actuals to ≤90 days, regime_states to
-    # ≤30 days, weather_obs to ≤14 days, and TRUNCATEs the stack pair
-    # (rebuilt by next stack run). Keeps the Supabase free-tier disk from
-    # refilling and re-triggering the May-22 outage.
+    # Nightly retention sweep. Trims actuals + stack pair to ≤90 days,
+    # regime_states to ≤30 days, weather_obs to ≤14 days. Keeps the
+    # Supabase free-tier disk from refilling and re-triggering the May-22
+    # outage. Stack pair uses time-windowed DELETE (not TRUNCATE) so the
+    # curves just built above survive into the day.
     try:
         prune_nightly.spawn()
         out["prune_spawned"] = True
@@ -564,6 +668,7 @@ def regime_infer_daily() -> dict:
     Regime tab's posteriors stay current between the weekly recalibrations.
     Operator can also run on demand: modal run modal_app.py::regime_infer_daily."""
     from datetime import UTC, datetime, timedelta
+
     from common.sentry import init_sentry
     from regime.infer_state import run_all
 
@@ -574,9 +679,9 @@ def regime_infer_daily() -> dict:
 
 @app.function(image=base_image, cpu=2.0, timeout=3600, secrets=_secrets)
 def prune_nightly() -> dict:
-    """Nightly retention sweep. Trims actuals to 90d, regime_states to 30d,
-    weather_obs to 14d; TRUNCATEs the stack pair. Same body as
-    prune_old_data — spawned from stack_run_daily.
+    """Nightly retention sweep. Trims actuals + stack pair to 90d,
+    regime_states to 30d, weather_obs to 14d. Same body as prune_old_data
+    — spawned from stack_run_daily.
     """
     return prune_old_data.local()
 
@@ -640,9 +745,10 @@ def models_weekly() -> dict:
     one green dot per kind per week. Failures in early steps don't block
     later ones — the bundle keeps going and reports per-step status.
 
-    The VLSTM step delegates to `train_vlstm_weekly.remote()` so the GPU
-    L4 only spins up for the training portion — the regime jobs run on
-    this CPU container.
+    The VLSTM step normally delegates to `train_vlstm_weekly.remote()` so the
+    GPU L4 only spins up for the training portion — the regime jobs run on
+    this CPU container. That step is PAUSED since 2026-12-17 (see
+    `train_vlstm_weekly`); the bundle reports it as skipped.
     """
     from common.sentry import init_sentry
 
@@ -678,10 +784,10 @@ def models_weekly() -> dict:
         out["regime_validate"] = {"error": str(e)}
 
     # 4) VLSTM weekly retrain on GPU L4 (emits vlstm_train).
-    try:
-        out["vlstm_train"] = train_vlstm_weekly.remote()
-    except Exception as e:  # noqa: BLE001
-        out["vlstm_train"] = {"error": str(e)}
+    # PAUSED 2026-12-17 by operator decision — see `train_vlstm_weekly`. To
+    # resume, restore:  out["vlstm_train"] = train_vlstm_weekly.remote()
+    # (inside the same try/except as the steps above).
+    out["vlstm_train"] = {"skipped": "paused 2026-12-17: no GPU until Modal has a payment method"}
 
     return out
 
@@ -728,9 +834,17 @@ _VLSTM_FORECAST_EVENING_CRON = modal.Cron("0 13 * * *")
 # week, OR upgrades the workspace plan and re-adds the schedule decorator.
 
 
-@app.function(image=base_image, gpu="L4", cpu=4.0, timeout=3600, secrets=_secrets)
+# PAUSED 2026-12-17 (operator decision). Modal now refuses to deploy an app
+# that contains a GPU function until the workspace has a payment method
+# ("Please add a payment method to use L4 GPU functions"), so the GPU request
+# is removed and `models_weekly` no longer calls this function. Nothing depends
+# on it today: every weekly model since November failed its gate and none is
+# active. To resume: add a payment method, put `gpu="L4"` back in the decorator
+# below and restore the call in `models_weekly`. Without the GPU a manual run
+# trains on 4 CPUs and may not finish inside the timeout.
+@app.function(image=base_image, cpu=4.0, timeout=3600, secrets=_secrets)
 def train_vlstm_weekly() -> dict:
-    """Weekly VLSTM retrain on Modal GPU L4.
+    """Weekly VLSTM retrain (GPU L4 when enabled; paused, see the note above).
 
     Runs the full pipeline: feature extraction → Lightning fit → AR(1)
     baseline comparison → gate decision → models row + weights save.

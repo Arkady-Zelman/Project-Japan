@@ -12,7 +12,7 @@
 
 import dynamic from "next/dynamic";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { JapanRegionalMap, type Metric } from "@/components/dashboard/JapanRegionalMap";
 import { RegionDetail } from "@/components/dashboard/RegionDetail";
@@ -44,8 +44,17 @@ const RegimePanel = dynamic(
   () => import("@/components/dashboard/RegimePanel").then((m) => m.RegimePanel),
   { ssr: false, loading: () => <Skeleton className="h-[360px] w-full" /> },
 );
+const TrackerTab = dynamic(
+  () => import("@/components/tracker/TrackerTab").then((m) => m.TrackerTab),
+  { ssr: false, loading: () => <Skeleton className="h-[420px] w-full" /> },
+);
+// WebGL scene (three.js): loaded only when the Assets tab is opened.
+const AssetMap = dynamic(
+  () => import("@/components/assetmap/AssetMap").then((m) => m.AssetMap),
+  { ssr: false, loading: () => <Skeleton className="h-full w-full" /> },
+);
 
-type TabId = "map" | "strategy" | "forecast" | "stack" | "regime" | "health";
+type TabId = "map" | "assets" | "strategy" | "tracker" | "forecast" | "stack" | "regime" | "health";
 
 const INGEST_KINDS = [
   "ingest_jepx_prices",
@@ -82,7 +91,9 @@ export function DashboardClient({
   const TABS: ReadonlyArray<TabBarItem<TabId>> = useMemo(
     () => [
       { value: "map", label: t("tab.map") },
+      { value: "assets", label: t("tab.assets") },
       { value: "strategy", label: t("tab.strategy") },
+      { value: "tracker", label: t("tab.tracker") },
       { value: "forecast", label: t("tab.forecast") },
       { value: "stack", label: t("tab.stack") },
       { value: "regime", label: t("tab.regime") },
@@ -139,6 +150,42 @@ export function DashboardClient({
     () => rows.find((r) => r.code === selectedRegion) ?? null,
     [rows, selectedRegion],
   );
+
+  // The asset map takes the wheel for zooming, so the page cannot be scrolled
+  // from on top of it. Opening the tab therefore brings the whole map into
+  // view (it is sized to the viewport below the header and the tab bar).
+  // The cards above the tabs finish loading after the first paint and move
+  // the map, so the position is re-applied while the page height is still
+  // changing: for three seconds at most, and never after the user's own input.
+  // The three seconds run from the first frame the browser draws, because a
+  // page opened in a background tab draws nothing until it is shown.
+  const assetsRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (tab !== "assets") return;
+    let live = true;
+    let timeout = 0;
+    const bring = () => {
+      if (live) assetsRef.current?.scrollIntoView({ block: "end" });
+    };
+    const stop = () => {
+      live = false;
+    };
+    const inputs = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+    for (const type of inputs) window.addEventListener(type, stop, { passive: true });
+    const frame = window.requestAnimationFrame(() => {
+      bring();
+      timeout = window.setTimeout(stop, 3000);
+    });
+    const observer = new ResizeObserver(bring);
+    observer.observe(document.body);
+    return () => {
+      live = false;
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timeout);
+      observer.disconnect();
+      for (const type of inputs) window.removeEventListener(type, stop);
+    };
+  }, [tab]);
 
   return (
     <main className="mx-auto w-full max-w-[1600px] px-6 py-10">
@@ -245,7 +292,21 @@ export function DashboardClient({
                 />
               </div>
             )}
+            {active === "assets" && (
+              <div
+                ref={assetsRef}
+                className="h-[calc(100dvh-8.5rem)] min-h-[480px] scroll-mb-3 overflow-hidden rounded-xl ring-1 ring-foreground/10"
+              >
+                <AssetMap />
+              </div>
+            )}
             {active === "strategy" && <StrategyTab />}
+            {active === "tracker" && (
+              <TrackerTab
+                region={selectedRegion ?? "TK"}
+                onRegionChange={(code) => setRegion(code as RegionCode)}
+              />
+            )}
             {active === "forecast" && <ForecastPanel />}
             {active === "stack" && <StackInspector />}
             {active === "regime" && <RegimePanel />}

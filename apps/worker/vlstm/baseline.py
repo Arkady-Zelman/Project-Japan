@@ -124,7 +124,7 @@ def evaluate_baseline(
         c, phi = fit_ar1(train.to_numpy())
 
         # Roll a forecast every 24h (= 48 slots) within the gate window.
-        squared_errors_per_horizon = [list() for _ in range(HORIZON_SLOTS)]
+        squared_errors_per_horizon: list[list[float]] = [[] for _ in range(HORIZON_SLOTS)]
         n_origins = 0
         origin_step = HORIZON_SLOTS
         origins = pd.date_range(
