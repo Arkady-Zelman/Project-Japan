@@ -864,6 +864,10 @@ Fiscal year `fy` is the Japanese FY (April–March), e.g. fiscal 2023 covers 202
 
 **Demand fallback for the 4 deferred utilities.** Until Kansai/Energia/quarterly families ship in v2.5, demand for CB/KS/CG/KY continues to flow from `japanesepower.org/demand.csv` (capped at 2024-03-31). `ingest_demand` writes `source='tso_area_jukyu'` for the 5 implemented utilities and `source='japanesepower_csv'` for the 4 fallback utilities — visible in audit and the dashboard.
 
+> **Amended 2026-12-19 (pending operator sign-off): time limits on the area files.** On 2026-12-17 Kyushu's site stopped answering. The reader waited 120 s per try and tried five times per file, so `ingest_demand` took 10.5 minutes (21:00 UTC). `ingest_generation_mix` then waited again on the same files, because the lru_cache keeps only successful reads, and `ingest_daily` hit Modal's 15-minute limit. Weather, FX, fuel and holidays never ran that night. As a result 16 Dec had no generation mix and no weather rows, and Kyushu's demand for 16–17 Dec is short. The reader in `_area_supply.py` now makes at most **3 tries per file** (connect 10 s, read 30 s; §7.2 item 3's five tries still apply to every other source). A site that fails every try is **not asked again for 30 minutes** by that process. Its later files fail at once with `SiteNotAnswering` and are recorded as errors, so one silent site costs a run under two minutes, once. Both jobs append `no answer from <host>` to their `compute_runs` notes. A 404 does not count as not answering. The map's reader (§18.5) is separate and makes one try.
+>
+> **Open, found 2026-12-19:** `setsuden.nw.tohoku-epco.co.jp`, the host of both Tohoku files, no longer resolves: DNS answers NOERROR with no address, from Modal and from the build machine. `demand_actuals` has no TH rows from 17 Dec, so generation mix and the map have none either. The same paths on `nw.tohoku-epco.co.jp` return 404. Tohoku's new address is not yet found. Until it is, TH costs each run a few seconds of failed lookups.
+
 ### 7.2 Required behaviour for every ingest job
 
 1. **Idempotent UPSERT.** Use `ON CONFLICT DO UPDATE` so a re-run never doubles up.

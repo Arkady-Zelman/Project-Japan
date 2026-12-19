@@ -34,14 +34,16 @@ parsers for each of the legacy formats. Both are tracked outside M4.
 from __future__ import annotations
 
 import io
+import time
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 import httpx
 import pandas as pd
 from pydantic import BaseModel, ConfigDict
 
-from common.retry import retry_transient
+from common.retry import TRANSIENT_ERRORS, retry_transient_attempts
 
 # ---------------------------------------------------------------------------
 # Per-utility configuration
@@ -326,12 +328,55 @@ class AreaSupplyRow(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-@retry_transient
-def _fetch_text(url: str, encoding: str) -> str:
-    """Download a CSV body as decoded text. Retries transient errors."""
-    r = httpx.get(url, timeout=120, headers={"User-Agent": "jepx-storage-ingest/1.0"})
+# Time limits (BUILD_SPEC §7.1.1 amendment 2026-12-19). On 2026-12-17 Kyushu's
+# site stopped answering. With a 120 s read limit and five tries per file, the
+# demand job waited 10.5 minutes on it, generation mix waited again on the same
+# files, and `ingest_daily` hit Modal's 15-minute limit before weather, FX,
+# fuel and holidays ran. A file is a few hundred KB, which a site that answers
+# sends within seconds. Now: at most three tries per file with shorter waits,
+# and a site that still does not answer is not asked again for 30 minutes, so
+# one silent site costs a run under two minutes once, not once per file.
+FETCH_TIMEOUT = httpx.Timeout(10.0, read=30.0)
+FETCH_ATTEMPTS = 3
+UNANSWERED_PAUSE_S = 30 * 60
+
+# host -> time.monotonic() when it last failed to answer after every try.
+_unanswered: dict[str, float] = {}
+
+
+class SiteNotAnswering(Exception):
+    """The site failed to answer earlier in this run; it was not asked again."""
+
+
+def _host(url: str) -> str:
+    return urlsplit(url).netloc
+
+
+def unanswered_hosts() -> list[str]:
+    """Hosts this process has stopped asking, for the ingest notes."""
+    now = time.monotonic()
+    return sorted(h for h, t in _unanswered.items() if now - t < UNANSWERED_PAUSE_S)
+
+
+@retry_transient_attempts(FETCH_ATTEMPTS)
+def _get_text(url: str, encoding: str) -> str:
+    r = httpx.get(url, timeout=FETCH_TIMEOUT, headers={"User-Agent": "jepx-storage-ingest/1.0"})
     r.raise_for_status()
     return r.content.decode(encoding, errors="replace")
+
+
+def _fetch_text(url: str, encoding: str) -> str:
+    """Download a CSV body as decoded text. Retries transient errors; a site
+    that still does not answer is skipped for `UNANSWERED_PAUSE_S`."""
+    host = _host(url)
+    failed_at = _unanswered.get(host)
+    if failed_at is not None and time.monotonic() - failed_at < UNANSWERED_PAUSE_S:
+        raise SiteNotAnswering(f"{host} did not answer earlier in this run; not asked again")
+    try:
+        return _get_text(url, encoding)
+    except TRANSIENT_ERRORS:
+        _unanswered[host] = time.monotonic()
+        raise
 
 
 @lru_cache(maxsize=128)

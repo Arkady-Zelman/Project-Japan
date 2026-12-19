@@ -215,6 +215,8 @@ def ingest(start: date, end: date) -> IngestResult:
             notes_parts.append(
                 f"japanesepower upstream latest={fallback_notes_latest.isoformat()}"
             )
+        if silent := _area_supply.unanswered_hosts():
+            notes_parts.append(f"no answer from {','.join(silent)}")
         notes = " | ".join(notes_parts)
 
         result = IngestResult(
