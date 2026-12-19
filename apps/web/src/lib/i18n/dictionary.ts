@@ -45,8 +45,8 @@ export const DICTIONARY = {
   },
 
   // ── Dashboard tabs ───────────────────────────────────────────────────
-  "tab.map": { en: "Map", ja: "マップ" },
   "tab.assets": { en: "Assets", ja: "設備" },
+  "tab.balance": { en: "Balance", ja: "需給" },
   "tab.strategy": { en: "Strategy", ja: "戦略" },
   "tab.tracker": { en: "Tracker", ja: "トラッカー" },
   "tab.forecast": { en: "Forecast", ja: "予測" },

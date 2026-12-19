@@ -97,6 +97,8 @@ def ingest(start: date, end: date) -> IngestResult:
                 f"deferred={','.join(sorted(skipped))} "
                 f"(see BUILD_SPEC §7.1.1 — different format families / no public CSV)."
             )
+        if silent := _area_supply.unanswered_hosts():
+            notes = "; ".join(filter(None, [notes, f"no answer from {','.join(silent)}"]))
 
         result = IngestResult(
             source="ingest_generation_mix",

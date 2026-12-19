@@ -1,7 +1,7 @@
 """Live area output by fuel from the grid operators' eria_jukyu CSVs.
 
-Reuses `ingest._area_supply` for the URL table (`AREA_SOURCES`), the HTTP
-fetch with retries (`_fetch_text`), format detection by column count
+Reuses `ingest._area_supply` for the URL table (`AREA_SOURCES`), format
+detection by column count
 (`_pick_monthly_fmt`), positional parsing (`_read_csv_with_format`) and cell
 coercion (`_coerce_value_to_mw`). It does not reuse `_parse_rows`, because
 that keeps only the generation direction of 揚水 (clamps pumping to 0) and
@@ -138,9 +138,10 @@ TextFetcher = Callable[[str, str], str]
 
 
 # One attempt with short waits. The nightly ingest's reader
-# (`ingest._area_supply._fetch_text`) waits 120 s and tries five times, which
-# suits a batch job; here it turned one stalled site (Kyushu, 2026-12-17) into a
-# run that outlived the worker's 15-minute limit, every half hour.
+# (`ingest._area_supply._fetch_text`) tries three times and then stops asking a
+# silent site for 30 minutes, which suits a batch job. Its earlier form (120 s,
+# five tries) turned one stalled site (Kyushu, 2026-12-17) into a map run that
+# outlived the worker's 15-minute limit, every half hour.
 LIVE_TIMEOUT = httpx.Timeout(8.0, read=20.0)
 
 

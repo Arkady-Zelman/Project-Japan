@@ -36,23 +36,35 @@ _TRANSIENT = (
 )
 
 
+TRANSIENT_ERRORS = _TRANSIENT
+
+
+def retry_transient_attempts(attempts: int) -> Callable[[Callable[..., T]], Callable[..., T]]:
+    """Decorator factory: `retry_transient` with `attempts` tries instead of 5."""
+
+    def decorate(fn: Callable[..., T]) -> Callable[..., T]:
+        def wrapper(*args, **kwargs) -> T:
+            for attempt in Retrying(
+                stop=stop_after_attempt(attempts),
+                wait=wait_exponential_jitter(initial=1, max=30, jitter=1),
+                retry=retry_if_exception_type(_TRANSIENT),
+                reraise=True,
+            ):
+                with attempt:
+                    return fn(*args, **kwargs)
+            raise RuntimeError("unreachable: tenacity always raises or returns")
+
+        wrapper.__wrapped__ = fn  # type: ignore[attr-defined]
+        wrapper.__name__ = fn.__name__
+        wrapper.__doc__ = fn.__doc__
+        return wrapper
+
+    return decorate
+
+
 def retry_transient(fn: Callable[..., T]) -> Callable[..., T]:
     """Decorator: retry the wrapped function on transient errors.
 
     5 attempts, exponential backoff (1s, 2s, 4s, 8s) with random jitter up to 1s.
     """
-    def wrapper(*args, **kwargs) -> T:
-        for attempt in Retrying(
-            stop=stop_after_attempt(5),
-            wait=wait_exponential_jitter(initial=1, max=30, jitter=1),
-            retry=retry_if_exception_type(_TRANSIENT),
-            reraise=True,
-        ):
-            with attempt:
-                return fn(*args, **kwargs)
-        raise RuntimeError("unreachable: tenacity always raises or returns")
-
-    wrapper.__wrapped__ = fn  # type: ignore[attr-defined]
-    wrapper.__name__ = fn.__name__
-    wrapper.__doc__ = fn.__doc__
-    return wrapper
+    return retry_transient_attempts(5)(fn)
