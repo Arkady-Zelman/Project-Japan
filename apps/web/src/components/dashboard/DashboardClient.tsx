@@ -1,11 +1,12 @@
 "use client";
 
 /**
- * Tab-bar shell for /dashboard. Holds the Map (default) and lazy-loads the
+ * Tab-bar shell for /dashboard. Opens on Assets (the asset map), then Balance
+ * (the regional supply-demand map, formerly "Map"), and lazy-loads the
  * remaining heavy chart panels (Forecast / Stack / Regime / Health) only on
  * tab activation. URL state in `?tab=...&area=...` so deep links work.
  *
- * The hero metric strip + Map tab both consume `useRealtimeRegionalBalance`
+ * The hero metric strip + Balance tab both consume `useRealtimeRegionalBalance`
  * for system-wide and per-region data, so 30-minute refresh + Realtime apply
  * across the page.
  */
@@ -25,6 +26,7 @@ import {
 import { MetricCard } from "@/components/ui/metric-card";
 import { PageHeader } from "@/components/ui/page-header";
 import { Skeleton } from "@/components/ui/skeleton";
+import { AssetMethodology } from "@/components/assetmap/AssetMethodology";
 import { TabBar, type TabBarItem } from "@/components/ui/tab-bar";
 import { useRealtimeRegionalBalance } from "@/hooks/useRealtimeRegionalBalance";
 import type { RegionCode } from "@/lib/japan-region-paths";
@@ -54,7 +56,26 @@ const AssetMap = dynamic(
   { ssr: false, loading: () => <Skeleton className="h-full w-full" /> },
 );
 
-type TabId = "map" | "assets" | "strategy" | "tracker" | "forecast" | "stack" | "regime" | "health";
+const TAB_IDS = [
+  "assets",
+  "balance",
+  "strategy",
+  "tracker",
+  "forecast",
+  "stack",
+  "regime",
+  "health",
+] as const;
+type TabId = (typeof TAB_IDS)[number];
+const DEFAULT_TAB: TabId = "assets";
+// Links from before the rename (?tab=map) still open the Balance tab.
+const TAB_ALIASES: Record<string, TabId> = { map: "balance" };
+
+function parseTab(raw: string | null): TabId {
+  if (raw == null) return DEFAULT_TAB;
+  const id = TAB_ALIASES[raw] ?? raw;
+  return (TAB_IDS as readonly string[]).includes(id) ? (id as TabId) : DEFAULT_TAB;
+}
 
 const INGEST_KINDS = [
   "ingest_jepx_prices",
@@ -90,8 +111,8 @@ export function DashboardClient({
 
   const TABS: ReadonlyArray<TabBarItem<TabId>> = useMemo(
     () => [
-      { value: "map", label: t("tab.map") },
       { value: "assets", label: t("tab.assets") },
+      { value: "balance", label: t("tab.balance") },
       { value: "strategy", label: t("tab.strategy") },
       { value: "tracker", label: t("tab.tracker") },
       { value: "forecast", label: t("tab.forecast") },
@@ -102,7 +123,7 @@ export function DashboardClient({
     [t],
   );
 
-  const tab = (searchParams.get("tab") ?? "map") as TabId;
+  const tab = parseTab(searchParams.get("tab"));
   const areaParam = searchParams.get("area");
   const [selectedRegion, setSelectedRegion] = useState<RegionCode | null>(
     (areaParam as RegionCode | null) ?? null,
@@ -277,7 +298,7 @@ export function DashboardClient({
       <TabBar value={tab} onValueChange={setTab} items={TABS}>
         {(active) => (
           <>
-            {active === "map" && (
+            {active === "balance" && (
               <div>
                 <JapanRegionalMap
                   selected={selectedRegion}
@@ -300,6 +321,7 @@ export function DashboardClient({
                 <AssetMap />
               </div>
             )}
+            {active === "assets" && <AssetMethodology />}
             {active === "strategy" && <StrategyTab />}
             {active === "tracker" && (
               <TrackerTab
