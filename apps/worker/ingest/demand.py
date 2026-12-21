@@ -148,12 +148,23 @@ def _fetch_per_utility_rows(start: date, end: date) -> tuple[list[_DemandRow], l
 
 
 def ingest(start: date, end: date) -> IngestResult:
-    """Fetch demand from both paths for [start, end). Idempotent UPSERT."""
+    """Fetch demand from both paths for [start, end). Idempotent UPSERT.
+
+    The per-utility fetch is widened by `AREA_SUPPLY_PUBLICATION_LAG_DAYS`
+    so a one-day cron window still picks up monthly-CSV cells the utility
+    fills in days after the slot. Placeholder rows with a timestamp and
+    blank MW cells are dropped in `_parse_rows` and are not upserted.
+    """
+    fetch_start, fetch_end = _area_supply.area_supply_fetch_window(start, end)
     with compute_run("ingest_demand") as run:
-        run.set_input({"start": start.isoformat(), "end": end.isoformat()})
+        run.set_input({
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "fetch_start": fetch_start.isoformat(),
+        })
 
         # Per-utility primary path
-        primary_rows, primary_errors = _fetch_per_utility_rows(start, end)
+        primary_rows, primary_errors = _fetch_per_utility_rows(fetch_start, fetch_end)
         primary_areas = set(_area_supply.implemented_area_codes())
 
         # japanesepower.org fallback for the 4 areas not in the primary set
@@ -163,7 +174,7 @@ def ingest(start: date, end: date) -> IngestResult:
         try:
             df = _fetch_japower_csv()
             fallback_notes_latest = _japower_upstream_latest(df)
-            fallback_rows = _melt_japower_window(df, start, end, fallback_areas)
+            fallback_rows = _melt_japower_window(df, fetch_start, fetch_end, fallback_areas)
         except Exception as e:
             primary_errors.append(f"japanesepower fallback: {e!r}")
 
@@ -221,8 +232,8 @@ def ingest(start: date, end: date) -> IngestResult:
 
         result = IngestResult(
             source="ingest_demand",
-            window_start=start,
-            window_end=end,
+            window_start=fetch_start,
+            window_end=fetch_end,
             rows_fetched=len(all_rows),
             rows_inserted=inserted,
             errors=errors,

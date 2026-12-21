@@ -26,9 +26,19 @@ from .models import IngestResult
 
 
 def ingest(start: date, end: date) -> IngestResult:
-    """Fetch generation mix from every implemented utility for [start, end)."""
+    """Fetch generation mix from every implemented utility for [start, end).
+
+    The fetch window is widened by `AREA_SUPPLY_PUBLICATION_LAG_DAYS` for
+    the same reason as demand: monthly CSVs publish late, and a one-day
+    cron window would never revisit a slot after the cells are filled.
+    """
+    fetch_start, fetch_end = _area_supply.area_supply_fetch_window(start, end)
     with compute_run("ingest_generation_mix") as run:
-        run.set_input({"start": start.isoformat(), "end": end.isoformat()})
+        run.set_input({
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "fetch_start": fetch_start.isoformat(),
+        })
 
         all_rows: list[tuple] = []
         errors: list[str] = []
@@ -51,7 +61,7 @@ def ingest(start: date, end: date) -> IngestResult:
                 errors.append(f"unknown area code {area_code}")
                 continue
 
-            rows, fetch_errors = _area_supply.fetch_for_area(area_code, start, end)
+            rows, fetch_errors = _area_supply.fetch_for_area(area_code, fetch_start, fetch_end)
             errors.extend(fetch_errors[:25])
             rows_fetched += len(rows)
 
@@ -102,8 +112,8 @@ def ingest(start: date, end: date) -> IngestResult:
 
         result = IngestResult(
             source="ingest_generation_mix",
-            window_start=start,
-            window_end=end,
+            window_start=fetch_start,
+            window_end=fetch_end,
             rows_fetched=rows_fetched,
             rows_inserted=inserted,
             errors=errors[:50],

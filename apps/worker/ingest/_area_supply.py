@@ -423,6 +423,44 @@ def _coerce_value_to_mw(v, multiplier: float) -> float | None:
         return None
 
 
+# Hokkaido's September 2026 monthly file still had blank MW cells from
+# 2026-09-14 onward on 2026-09-23 (last real slot 2026-09-13 23:30) while
+# DATE/TIME were filled through month-end. Hokuriku does the same for the
+# unpublished tail of the current day. The daily cron only asks for
+# [yesterday, today), so a NULL upsert of those placeholders is never
+# revisited after the utility fills the cells in. 45 days covers one
+# calendar month of publication delay plus the previous month's file.
+AREA_SUPPLY_PUBLICATION_LAG_DAYS = 45
+
+
+def area_supply_fetch_window(start: date, end: date) -> tuple[date, date]:
+    """Widen [start, end) backward so a lagged monthly CSV is re-read.
+
+    Callers that pass a one-day cron window would otherwise miss slots the
+    utility publishes days later. Re-fetching is an idempotent UPSERT.
+    """
+    return start - timedelta(days=AREA_SUPPLY_PUBLICATION_LAG_DAYS), end
+
+
+def _is_unpublished_placeholder(
+    demand_mw: float | None,
+    fuel_outputs: dict[str, float | None],
+    curtailments: dict[str, float | None],
+) -> bool:
+    """True when DATE/TIME parsed but every MW cell is blank.
+
+    Those rows are calendar placeholders, not measurements. Upserting them
+    writes NULL and, on conflict, wipes a previously stored value.
+    """
+    if demand_mw is not None:
+        return False
+    if any(v is not None for v in fuel_outputs.values()):
+        return False
+    if any(v is not None for v in curtailments.values()):
+        return False
+    return True
+
+
 def _parse_rows(
     df: pd.DataFrame,
     src: UtilitySource,
@@ -468,6 +506,9 @@ def _parse_rows(
                 curtailments[code] = _coerce_value_to_mw(
                     row.get(curt_header), fmt.mw_multiplier
                 )
+
+        if _is_unpublished_placeholder(demand_mw, fuel_outputs, curtailments):
+            continue
 
         out.append(
             AreaSupplyRow(
