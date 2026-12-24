@@ -21,11 +21,17 @@ TK_URL = "https://www.tepco.co.jp/forecast/html/images/eria_jukyu_202612_03.csv"
 
 
 class FakeGet:
-    """Stands in for httpx.get: hosts in `silent` time out, others answer."""
+    """Stands in for httpx.get: hosts in `silent` fail, others answer."""
 
-    def __init__(self, silent: set[str] | None = None, status: int = 200) -> None:
+    def __init__(
+        self,
+        silent: set[str] | None = None,
+        status: int = 200,
+        fail_exc: type[httpx.HTTPError] = httpx.ReadTimeout,
+    ) -> None:
         self.silent = silent or set()
         self.status = status
+        self.fail_exc = fail_exc
         self.calls: list[str] = []
         self.timeouts: list[object] = []
 
@@ -34,7 +40,7 @@ class FakeGet:
         self.timeouts.append(timeout)
         request = httpx.Request("GET", url)
         if _area_supply._host(url) in self.silent:
-            raise httpx.ReadTimeout("timed out", request=request)
+            raise self.fail_exc("failed", request=request)
         return httpx.Response(self.status, content=b"a,b\n", request=request)
 
 
@@ -126,3 +132,48 @@ def test_default_retry_still_makes_five_attempts(monkeypatch):
         flaky()
     assert len(calls) == 5
     assert flaky.__name__ == "flaky"
+
+
+def test_read_error_is_retried_and_pauses_the_host(monkeypatch):
+    """A peer that resets mid-download raises ReadError, not ConnectError.
+
+    The area reader must use the same three tries and 30-minute pause as a
+    read timeout; otherwise one reset drops the area for the nightly UTC
+    window, and the next night's window does not look back.
+    """
+    fake = FakeGet(silent={"www.kyuden.co.jp"}, fail_exc=httpx.ReadError)
+    monkeypatch.setattr(httpx, "get", fake)
+    with pytest.raises(httpx.ReadError):
+        _area_supply._fetch_text(KY_URL, "cp932")
+    assert fake.calls == [KY_URL] * _area_supply.FETCH_ATTEMPTS
+    fake.calls.clear()
+    with pytest.raises(_area_supply.SiteNotAnswering):
+        _area_supply._fetch_text(KY_URL_2, "cp932")
+    assert fake.calls == []
+    assert _area_supply.unanswered_hosts() == ["www.kyuden.co.jp"]
+
+
+def test_default_retry_retries_read_error(monkeypatch):
+    calls = []
+
+    @retry.retry_transient
+    def flaky() -> None:
+        calls.append(1)
+        raise httpx.ReadError("connection reset")
+
+    with pytest.raises(httpx.ReadError):
+        flaky()
+    assert len(calls) == 5
+
+
+def test_default_retry_retries_write_error(monkeypatch):
+    calls = []
+
+    @retry.retry_transient
+    def flaky() -> None:
+        calls.append(1)
+        raise httpx.WriteError("connection reset")
+
+    with pytest.raises(httpx.WriteError):
+        flaky()
+    assert len(calls) == 5
