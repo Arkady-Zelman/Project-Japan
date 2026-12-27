@@ -348,9 +348,18 @@ def build_feature_window(
 ) -> FeatureWindow | None:
     """Build one (X, y, stack_horizon) example at the given origin.
 
-    Returns None if any lookback or horizon slot is missing the AR (price)
-    or fundamental (stack) baseline — the LSTM can't learn from a window
-    with holes in the target series.
+    Returns None if any lookback slot is missing the AR (price) or
+    fundamental (stack) baseline — the LSTM can't learn from a window
+    with holes in the input series.
+
+    Training (`with_target=True`) also requires realised price and stack
+    on the horizon, because those are the log-price labels.
+
+    Inference (`with_target=False`) must not require horizon stack. The
+    twice-daily cron origins sit at "now", and `stack_run_daily` only
+    writes slots that already have demand, so the next 24h never has
+    stack rows. Reconstruction is `exp(y_hat)` (log-price target);
+    `stack_horizon_kwh` is unused at inference.
 
     `origin` is the END of the lookback window and the START of the
     horizon. lookback covers `[origin − LOOKBACK*30min, origin)`, horizon
@@ -365,14 +374,20 @@ def build_feature_window(
             return None
         X.append(row)
 
-    # Stack output for the forecast horizon — used for raw-price reconstruction.
+    # Stack output for the forecast horizon. Training needs it as a
+    # completeness check alongside realised prices. Inference carries
+    # the last known stack only to keep the vector aligned.
+    last_lookback = origin - timedelta(minutes=SLOT_MIN)
+    last_known_stack = cache.stack_kwh.get(last_lookback, 0.0)
     stack_horizon: list[float] = []
     y: list[float] | None = [] if with_target else None
     for j in range(HORIZON_SLOTS):
         slot = origin + timedelta(minutes=SLOT_MIN * j)
         s = cache.stack_kwh.get(slot)
         if s is None:
-            return None
+            if with_target:
+                return None
+            s = stack_horizon[-1] if stack_horizon else last_known_stack
         stack_horizon.append(s)
         if y is not None:
             p = cache.price_kwh.get(slot)
