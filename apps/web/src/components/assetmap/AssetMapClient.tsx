@@ -529,6 +529,7 @@ export default function AssetMapClient() {
           area={areas.get(selection.code)}
           code={selection.code}
           s={s}
+          lang={lang}
           now={now}
           snapshot={snapshot}
           onClose={() => setSelection(null)}
