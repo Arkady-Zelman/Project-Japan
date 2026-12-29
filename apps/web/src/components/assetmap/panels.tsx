@@ -18,10 +18,12 @@ import {
   isEstimate,
   plantState,
 } from "@/lib/assetmap/model";
+import { outputFormula, type FormulaKey } from "@/lib/assetmap/formulas";
 import type { AssetMapStrings, Lang } from "@/lib/assetmap/strings";
 import type { AreaLive, Asset, AssetMapSnapshot, LngTerminal } from "@/lib/assetmap/types";
 
 import { EstTag, PANEL } from "./chrome";
+import { Equation } from "./Equation";
 
 function Shell({
   title,
@@ -76,6 +78,18 @@ function Row({ k, children }: { k: string; children: ReactNode }) {
 function SectionTitle({ children }: { children: ReactNode }) {
   return (
     <h3 className="mb-1.5 mt-4 text-[11px] font-semibold uppercase tracking-[0.16em] text-[#8e99a6]">{children}</h3>
+  );
+}
+
+/** The formulas behind the estimates just above, each symbol explained on hover. */
+function Formulas({ items, lang }: { items: { f: FormulaKey; caption: string }[]; lang: Lang }) {
+  if (items.length === 0) return null;
+  return (
+    <div className="mt-2 space-y-1.5 border-l-2 border-[#f6c39a]/40 pl-2.5 text-[12px] text-[#aab4c0]">
+      {items.map((e) => (
+        <Equation key={e.f} f={e.f} caption={e.caption} lang={lang} />
+      ))}
+    </div>
   );
 }
 
@@ -136,6 +150,18 @@ export function AssetPanel({
             : ""}
         </p>
       )}
+      <Formulas
+        lang={lang}
+        items={[
+          ...(a.output_basis === "allocated" ? [{ f: outputFormula(a.kind), caption: s.output }] : []),
+          ...(a.fill_basis === "modelled"
+            ? ([
+                { f: "fill", caption: s.fill },
+                { f: "storedEnergy", caption: s.storedEnergy },
+              ] as const)
+            : []),
+        ]}
+      />
       {a.output_mw !== null && a.output_mw < 0 && <p className="mt-1.5 text-[12px] text-[#8cc8f2]">{s.pumpingNote}</p>}
 
       <SectionTitle>{s.units}</SectionTitle>
@@ -252,6 +278,7 @@ export function TerminalPanel({
       <p className="mt-2 rounded-md border border-dashed border-[#f6c39a]/40 px-2.5 py-1.5 text-[12px] text-[#e2c4a8]">
         {s.estimateNote} {nat.assumptions.note}
       </p>
+      <Formulas lang={lang} items={[{ f: "sendout", caption: s.sendout }]} />
       <SectionTitle>{s.lngNational}</SectionTitle>
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
         <Row k={s.lngStock}>
@@ -268,6 +295,14 @@ export function TerminalPanel({
           {nat.implied_arrivals_t_per_week !== null && <EstTag s={s} basis="modelled" />}
         </Row>
       </dl>
+      <Formulas
+        lang={lang}
+        items={[
+          { f: "lngBurn", caption: s.lngBurnArea },
+          { f: "nationalBurn", caption: s.lngBurn },
+          { f: "arrivals", caption: s.impliedArrivals },
+        ]}
+      />
       <StockWeeks s={s} weeks={nat.stock} />
       <SourcesFooter s={s} snapshot={snapshot} onOpen={onOpenSources} />
     </Shell>
@@ -312,6 +347,7 @@ export function AreaPanel({
   area,
   code,
   s,
+  lang,
   now,
   snapshot,
   onClose,
@@ -320,6 +356,7 @@ export function AreaPanel({
   area: AreaLive | undefined;
   code: keyof AssetMapStrings["areas"];
   s: AssetMapStrings;
+  lang: Lang;
   now: number;
   snapshot: AssetMapSnapshot;
   onClose: () => void;
@@ -400,6 +437,13 @@ export function AreaPanel({
         </Row>
       </dl>
       {area && <p className="mt-1 text-[11px] text-[#8e99a6]">{s.fillWindow(area.storage.fill_window_days)}</p>}
+      <Formulas
+        lang={lang}
+        items={[
+          { f: "fill", caption: s.modelledFill },
+          { f: "storedEnergy", caption: s.storedEnergy },
+        ]}
+      />
 
       <SectionTitle>LNG</SectionTitle>
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
@@ -409,6 +453,7 @@ export function AreaPanel({
         </Row>
         <Row k={s.attributedShare}>{fmtPct(area?.attributed_share ?? null)}</Row>
       </dl>
+      <Formulas lang={lang} items={[{ f: "lngBurn", caption: s.lngBurn }]} />
       <SourcesFooter s={s} snapshot={snapshot} onOpen={onOpenSources} />
     </Shell>
   );

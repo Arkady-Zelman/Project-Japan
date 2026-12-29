@@ -81,8 +81,10 @@ type Strings = {
   pumped: string;
   battery: string;
   modelledFill: string;
+  storedEnergy: string;
   fillWindow: (d: number) => string;
   lngBurn: string;
+  lngBurnArea: string;
   attributedShare: string;
   latestSlot: string;
   minAgo: (m: number) => string;
@@ -257,8 +259,10 @@ const en: Strings = {
   pumped: "Pumped hydro",
   battery: "Battery",
   modelledFill: "Modelled fill",
+  storedEnergy: "Stored energy",
   fillWindow: (d) => `position in trailing ${d}-day range`,
   lngBurn: "LNG burn for power",
+  lngBurnArea: "LNG burn, one area",
   attributedShare: "Output attributed to disclosed units",
   latestSlot: "Latest slot",
   minAgo: (m) => (m < 60 ? `${m} min ago` : `${Math.floor(m / 60)} h ${m % 60} min ago`),
@@ -439,8 +443,10 @@ const ja: Strings = {
   pumped: "揚水",
   battery: "蓄電池",
   modelledFill: "推定貯蔵率",
+  storedEnergy: "貯蔵エネルギー",
   fillWindow: (d) => `過去 ${d} 日間の範囲内での位置`,
   lngBurn: "発電用 LNG 消費",
+  lngBurnArea: "エリアの LNG 消費量",
   attributedShare: "公表ユニットに帰属できた出力の割合",
   latestSlot: "最新コマ",
   minAgo: (m) => (m < 60 ? `${m} 分前` : `${Math.floor(m / 60)} 時間 ${m % 60} 分前`),
