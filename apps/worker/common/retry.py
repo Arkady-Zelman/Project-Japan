@@ -28,6 +28,10 @@ T = TypeVar("T")
 
 _TRANSIENT = (
     httpx.ConnectError,
+    # ReadError / WriteError are NetworkErrors, not ConnectError. A peer that
+    # resets mid-download (or mid-request) is otherwise not retried.
+    httpx.ReadError,
+    httpx.WriteError,
     httpx.ReadTimeout,
     httpx.WriteTimeout,
     httpx.PoolTimeout,
