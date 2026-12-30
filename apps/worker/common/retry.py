@@ -28,6 +28,10 @@ T = TypeVar("T")
 
 _TRANSIENT = (
     httpx.ConnectError,
+    # ConnectTimeout is a TimeoutException, not a ConnectError. The area-file
+    # reader uses a 10 s connect limit; without this, a handshake that stalls
+    # is not retried and the host is not marked unanswered.
+    httpx.ConnectTimeout,
     httpx.ReadTimeout,
     httpx.WriteTimeout,
     httpx.PoolTimeout,

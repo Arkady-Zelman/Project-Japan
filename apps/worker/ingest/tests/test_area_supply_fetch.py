@@ -23,9 +23,15 @@ TK_URL = "https://www.tepco.co.jp/forecast/html/images/eria_jukyu_202612_03.csv"
 class FakeGet:
     """Stands in for httpx.get: hosts in `silent` time out, others answer."""
 
-    def __init__(self, silent: set[str] | None = None, status: int = 200) -> None:
+    def __init__(
+        self,
+        silent: set[str] | None = None,
+        status: int = 200,
+        timeout_exc: type[httpx.TimeoutException] = httpx.ReadTimeout,
+    ) -> None:
         self.silent = silent or set()
         self.status = status
+        self.timeout_exc = timeout_exc
         self.calls: list[str] = []
         self.timeouts: list[object] = []
 
@@ -34,7 +40,7 @@ class FakeGet:
         self.timeouts.append(timeout)
         request = httpx.Request("GET", url)
         if _area_supply._host(url) in self.silent:
-            raise httpx.ReadTimeout("timed out", request=request)
+            raise self.timeout_exc("timed out", request=request)
         return httpx.Response(self.status, content=b"a,b\n", request=request)
 
 
@@ -126,3 +132,36 @@ def test_default_retry_still_makes_five_attempts(monkeypatch):
         flaky()
     assert len(calls) == 5
     assert flaky.__name__ == "flaky"
+
+
+def test_connect_timeout_is_retried_and_pauses_the_host(monkeypatch):
+    """A stalled TCP handshake raises ConnectTimeout, not ConnectError.
+
+    The area reader gives up connecting after 10 s. That failure must use the
+    same three tries and 30-minute pause as a read timeout; otherwise one
+    slow handshake drops the area for the nightly UTC window, and the next
+    night's window does not look back.
+    """
+    fake = FakeGet(silent={"www.kyuden.co.jp"}, timeout_exc=httpx.ConnectTimeout)
+    monkeypatch.setattr(httpx, "get", fake)
+    with pytest.raises(httpx.ConnectTimeout):
+        _area_supply._fetch_text(KY_URL, "cp932")
+    assert fake.calls == [KY_URL] * _area_supply.FETCH_ATTEMPTS
+    fake.calls.clear()
+    with pytest.raises(_area_supply.SiteNotAnswering):
+        _area_supply._fetch_text(KY_URL_2, "cp932")
+    assert fake.calls == []
+    assert _area_supply.unanswered_hosts() == ["www.kyuden.co.jp"]
+
+
+def test_default_retry_retries_connect_timeout(monkeypatch):
+    calls = []
+
+    @retry.retry_transient
+    def flaky() -> None:
+        calls.append(1)
+        raise httpx.ConnectTimeout("timed out")
+
+    with pytest.raises(httpx.ConnectTimeout):
+        flaky()
+    assert len(calls) == 5
